@@ -18,7 +18,11 @@ from datetime import UTC, datetime, timedelta
 
 from papra_suite import __version__
 from papra_suite.config import ConfigError, load_config
-from papra_suite.store import INGEST_EVENT_KINDS
+from papra_suite.store import (
+    CONTENT_SHRINK_LAST_SETTING,
+    CONTENT_SHRINK_REFUSALS_SETTING,
+    INGEST_EVENT_KINDS,
+)
 from papra_suite.untrusted_text import UNSAFE_CATEGORIES as _UNSAFE_CATEGORIES
 
 # Signals that must stop the service cleanly. SIGTERM is what `docker stop`
@@ -484,6 +488,50 @@ def _metadata_writer_line(writer: dict) -> str:
     return f"metadata writer: {writer['state']}"
 
 
+def _content_shrink_facts(store) -> dict:
+    """The shrink gate as data: the mode in force, the threshold, and what it has refused.
+
+    Read from the settings rows rather than from the config, unlike the writer lines above. Those
+    answer "what will this process do when it starts", which is a config question; this answers
+    "what has the writer that has been running been refusing to do", which is only in the store.
+    Reading
+    the config here would print the operator's intention while the refusals piled up underneath it.
+
+    A counter that is not a number comes back as -1 rather than 0. A hand-edited settings row that
+    reads as "no refusals" is the exact thing this group exists to make impossible.
+    """
+    from papra_suite import indexing
+
+    raw_last = store.get_setting(CONTENT_SHRINK_LAST_SETTING)
+    try:
+        last = json.loads(raw_last) if raw_last else None
+    except ValueError:
+        last = {"unparseable": raw_last}
+    try:
+        refusals = int((store.get_setting(CONTENT_SHRINK_REFUSALS_SETTING) or "0").strip())
+    except ValueError:
+        refusals = -1
+    return {"policy": indexing.shrink_policy(store), "ratio": indexing.shrink_ratio(store),
+            "refusals": refusals, "last": last}
+
+
+def _content_shrink_line(group: dict) -> str:
+    """`content shrink: ...` — how much text a write may take away, and what that has cost.
+
+    The number on its own is the whole reason to look: `refused=412` during a handover means the
+    bridge is declining to overwrite Papra's text 412 times, which is either the gate doing its job
+    against a bad extractor or the wrong policy for this corpus, and `check` cannot tell you which.
+    The `last=` suffix is there so the first thing to look at is a document rather than a statistic.
+    """
+    last = group["last"]
+    tail = ""
+    if isinstance(last, dict) and last.get("papra_document_id"):
+        tail = (f" last={last['papra_org_id']}/{last['papra_document_id']} "
+                f"({last.get('held_chars')}->{last.get('new_chars')} chars)")
+    return (f"content shrink: policy={group['policy']} ratio={group['ratio']} "
+            f"refused={group['refusals']}{tail}")
+
+
 def _check_facts(store, config) -> dict:
     """Every read `check` performs, taken once, in one place.
 
@@ -530,6 +578,8 @@ def _check_facts(store, config) -> dict:
         facts["index_unavailable"] = "index_generation names no current generation"
     except sqlite3.Error as error:
         facts["index_unavailable"] = type(error).__name__
+
+    facts["content_shrink"] = _content_shrink_facts(store)
 
     deletion: dict = {"stamp": store.get_setting(indexing.LAST_DELETION_PASS_SETTING),
                       "set_aside": None, "set_aside_stale": False,
@@ -693,6 +743,7 @@ def main() -> int:
         print(_oversized_line(facts["oversized"]))
         print(_content_writer_line(facts["content_writer"]))
         print(_metadata_writer_line(facts["metadata_writer"]))
+        print(_content_shrink_line(facts["content_shrink"]))
         print(_mcp_line(facts["mcp"]))
         return 0
 

@@ -59,6 +59,7 @@ listener test imports directly because the SDK's client speaks it, not `httpx`).
 | `PAPRA_MAX_DOCUMENT_BYTES` | default `104857600` (100 MiB). Over it a document is **not enrolled, and so never indexed** — the remedy is to compress it and re-upload to Papra, or raise this and re-run `backfill`. One number for both consumers (the OCR worker's memory guard and the enrollment gate). A typo (`10MB`, `1e8`, `-5`, `0`) is a startup refusal naming the bad value, never a silent fall back to the default — see "Documents that are too big" |
 | `PAPRA_KREUZAKT_URL` | the Kreuzakt index, e.g. `http://kreuzakt:3000`. **Unsetting it disables nothing:** the parser falls back to that same address, and there is no no-index mode in the code. With the index unreachable, MCP search answers `index_unavailable` — it never falls back to a Papra search — while the sweep and the enroll path fail and book `index_failed`. To stop the index, stop the Kreuzakt service; and note that `check` will not report the difference, because it reads the ledger rather than the index (runbook A.1b) |
 | `PAPRA_INDEX_CONTENT_DELIVERY` | default `false` — see "Handing the `content` column over" |
+| `PAPRA_CONTENT_SHRINK_POLICY`, `PAPRA_CONTENT_SHRINK_RATIO` | default `refuse` and `0.5`. How much text a delivery may take away from Papra while the content flag is on: `refuse` (default), `fill_only`, or `allow`. A policy name outside those three, or a ratio outside `0 < r <= 1`, is a startup refusal naming the variable — see "How much text a delivery may take away" |
 | `PAPRA_INDEX_METADATA_DELIVERY` | default `false` — see "Handing the title, date and note over" |
 | `PAPRA_LEGACY_WORKERS` | default `true` — this suite's OCR and title workers keep writing; flipping it off is the handover |
 | `PAPRA_INDEX_MAX_ATTEMPTS`, `PAPRA_INDEX_POLL_INTERVAL_S`, `PAPRA_INDEX_WAIT_TIMEOUT_S`, `PAPRA_INDEX_QUERY_MAX_CHARS`, `PAPRA_INDEX_SEARCH_SCAN_ROWS` | optional tuning of the index pipeline |
@@ -830,6 +831,7 @@ is what applies it.
 | `PAPRA_INDEX_CONTENT_DELIVERY` | `false` | the bridge indexes documents and never writes `content` |
 | `PAPRA_LEGACY_WORKERS` | `true` | this suite's OCR worker and title writer stay in charge, and new documents still enter the `ocr` queue. It does not touch Papra's own extraction, which no flag here stops |
 | `PAPRA_INDEX_METADATA_DELIVERY` | `false` | the bridge indexes documents and never writes `name`, `documentDate` or `notes`. On means it writes all three — but only where it can prove the field is still ours, see "Handing the title, date and note over". Papra's own enrichment keeps running regardless: no flag here stops it |
+| `PAPRA_CONTENT_SHRINK_POLICY` | `refuse` | how much text a delivery is allowed to take away from the column it is about to overwrite. Only matters once the row above is on |
 
 **Drain the legacy queue before you flip, and not for tidiness.** Three things write
 Papra's `content`: this suite's OCR worker, this bridge, and Papra's own extraction, which
@@ -912,6 +914,34 @@ ordered operation:
    step 3's proof is for is the interval the refusal cannot see — a queue that is half
    drained while the loops have already stopped claiming, which nothing refuses for you.
 
+**How much text a delivery may take away.** Papra keeps no previous version of `content`: an
+overwrite is not a change you can review afterwards, it is the old text gone. That makes one
+question different in kind from the two switches above, and the bridge answers it before it writes.
+
+The comparison is against **what Papra holds at the moment of the write**, never against the text
+this bridge last sent (our own last send is a fact about us; the column is the thing at risk), and it
+is a coarse one on purpose — a blast-radius gate, not a diff. Three policies, set by
+`PAPRA_CONTENT_SHRINK_POLICY` and read from the `settings` table like the delivery flags:
+
+| Policy | Writes | Use |
+|---|---|---|
+| `refuse` (default) | unless the new text is at least `PAPRA_CONTENT_SHRINK_RATIO` (default `0.5`) of what Papra holds, **on unchanged bytes** | the default, because it is the only one that cannot lose anything. A refusal is visible: counted, and logged with both lengths |
+| `fill_only` | only into a blank column, never over text that is already there | the most conservative option during a test bucket |
+| `allow` | always, exactly as before this gate existed | when you have measured that the archive is mostly scans and truncation is not the risk you are carrying |
+
+Two details keep the gate from becoming a freeze. **Different bytes are a different document**: if
+Papra reports an `originalSha256Hash` other than the one this reference was indexed against, the
+person replaced the file, and a shorter text on it is legitimate. A Papra that publishes no hash is
+read as *unchanged* bytes, because the absence of a discriminator must not open the gate. And the
+ratio only ever refuses *shorter* text, so a better extraction that grows the column always lands.
+
+A refusal is counted corpus-wide (`refused=` on the `content shrink:` line, `content_shrink` in
+`check --json`) rather than charged to the document. That is deliberate: a refused PATCH is the
+document's own problem and retires after five, while a shorter extraction is neither the document's
+fault nor something a retry will fix — charging it the same way would retire references for our
+extractor being worse, which is the misattribution this file already had to correct once. The last
+refusal is stamped with the document and both lengths, so `refused=412` has somewhere to start.
+
 **`check` reports the handover in the same breath as the config**, because the two
 questions an operator asks — "how far did this get" and "should I have restarted" — are
 one question. The lines are appended to what `check` already prints:
@@ -920,6 +950,7 @@ one question. The lines are appended to what `check` already prints:
 index: 118 refs, 112 current, 6 stale, 0 unledgered, 96 delivered, 3 extraction-empty, 0 delivery-blocked, protected_name=4 protected_date=61 protected_notes=2, 0 repairs(24h), 0 cleanup-pending (failed 0, skipped 0)
 content writer: suite ocr worker (legacy)
 metadata writer: suite title worker (legacy)
+content shrink: policy=refuse ratio=0.5 refused=0
 ```
 
 - `refs` counts every row the ledger has ever held, deletions and stale bindings included;
@@ -964,6 +995,12 @@ metadata writer: suite title worker (legacy)
   `pending` and `failed` both read zero next to a document that is gone from Papra and still in
   search is the signal to read the reasons: `papra-suite ledger --status` prints the count, and the
   rows carry their own explanation.
+- `content shrink:` is the gate above, printed whether or not it has refused anything, because during
+  a handover the question is "what would this build do to my text", and a readout that only speaks up
+  after a refusal cannot answer it. `refused` is cumulative across the whole corpus, and `last=` names
+  the document, the characters held and the characters offered. A non-zero count is either the gate
+  saving text or the wrong policy for this corpus — `check` cannot tell you which, and that is the
+  point of showing it next to the writer lines rather than in a log nobody reads.
 - `protected_name/date/notes` count the fields this bridge has stopped writing because Papra
   holds a value it cannot attribute to itself — usually a rename or a note the user typed.
   Protection is permanent and carries no record of *why* it was set, so one legitimate rename

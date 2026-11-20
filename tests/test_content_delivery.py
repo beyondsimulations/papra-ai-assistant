@@ -31,6 +31,9 @@ import pytest
 
 import papra_suite.store as store_module
 from papra_suite.indexing import (
+    CONTENT_SHRINK_POLICY_SETTING,
+    CONTENT_SHRINK_RATIO_SETTING,
+    SKIPPED_SHRINK,
     DeliveryDisabled,
     GenerationSuperseded,
     IndexFailed,
@@ -41,7 +44,12 @@ from papra_suite.indexing import (
 )
 from papra_suite.kreuzakt_client import KzDocument
 from papra_suite.papra_client import PapraError
-from papra_suite.store import EMPTY_EXTRACTION_SHA, Store
+from papra_suite.store import (
+    CONTENT_SHRINK_REFUSALS_SETTING,
+    EMPTY_EXTRACTION_SHA,
+    Store,
+)
+from tests.test_config import BASE_ENV
 from tests.test_index_job import DOC_ID, HASH, NAME, ORG, FakeKreuzakt, FakePapra, make_job
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -381,6 +389,241 @@ async def test_the_extraction_empty_counter_moves(store, fake_papra):
 
 
 # --- a refused write, and a walk that survives one -------------------------------
+
+# -- the shrink gate: never trade a year of text for a worse extraction -----------------------
+
+#: Long enough that "materially shorter" is not a rounding argument, and a shape a real
+#: degraded extraction produces: the same document, a fraction of the characters.
+DEGRADED_TEXT = "Rechnung 4711 " * 40            # 560 chars: non-blank, and a tenth of the rest
+FULL_TEXT = "Rechnung 4711 " * 400               # 5600 chars, the same document extracted properly
+#: A whitespace-only extraction: not empty to `len()`, empty to the guard.
+BLANK_PAGE = "\n  \t "
+
+
+def shrink_store(store, fake_kz, fake_papra, *, held: str, policy: str | None = None,
+                 ratio: str | None = None, papra_hash: str | None = HASH) -> None:
+    """One indexed document, Papra holding `held`, and the gate configured.
+
+    The gate reads its policy from the settings rows the daemon seeds, exactly like the delivery
+    flag does, so the tests configure the same rows an operator would edit — not a parameter that
+    exists only for tests.
+    """
+    # Not a formality: with the parameter missing from a caller's signature, `fake_kz` resolves
+    # to the fixture function at module scope, `indexed` then sets `.document` on a function
+    # object, and the test goes on passing against an index that does not exist.
+    assert isinstance(fake_kz, FakeKreuzakt), "the caller's signature is missing `fake_kz`"
+    open_gate(store)
+    indexed(store, fake_kz, content=FULL_TEXT)
+    fake_papra.document["content"] = held
+    if papra_hash is None:
+        fake_papra.document.pop("originalSha256Hash", None)
+    else:
+        fake_papra.document["originalSha256Hash"] = papra_hash
+    if policy is not None:
+        store.set_setting(CONTENT_SHRINK_POLICY_SETTING, policy)
+    if ratio is not None:
+        store.set_setting(CONTENT_SHRINK_RATIO_SETTING, ratio)
+
+
+async def deliver(store, fake_papra, content: str) -> str:
+    ref = store.ledger_get(ORG, DOC_ID)
+    return await deliver_content(fake_papra, store, ref, kz_doc(content=content),
+                                 generation=store.get_generation())
+
+
+async def test_a_materially_shorter_text_is_not_written_and_is_counted(store, fake_kz, fake_papra,
+                                                                       caplog):
+    """The one unrecoverable act in this function, now gated.
+
+    Papra keeps no previous version of `content`, so a write of materially shorter text is not a
+    correction waiting to be reviewed — it is the old text gone. The default is to refuse and count,
+    because the failure this exists for (a degraded extraction, a page budget set too low, a
+    renderer that produced half a page) looks exactly like a successful delivery: 200 from Papra,
+    ledger
+    receipt written, document still "indexed".
+    """
+    caplog.set_level(logging.WARNING, logger="papra_suite.indexing")
+    shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT)
+
+    outcome = await deliver(store, fake_papra, DEGRADED_TEXT)
+
+    assert outcome == SKIPPED_SHRINK
+    assert fake_papra.patched == [], (
+        f"{len(FULL_TEXT)} characters were replaced by {len(DEGRADED_TEXT)}")
+    assert fake_papra.document["content"] == FULL_TEXT
+    assert store.ledger_get(ORG, DOC_ID).delivered_sha is None, "a refusal wrote a receipt"
+    assert store.get_setting(CONTENT_SHRINK_REFUSALS_SETTING) == "1"
+    # The line has to carry both lengths: "refused" without "what was lost" sends an operator to
+    # the database instead of telling them whether anything actually was.
+    assert str(len(DEGRADED_TEXT)) in caplog.text and str(len(FULL_TEXT)) in caplog.text
+
+
+async def test_a_longer_text_still_lands_so_the_gate_is_not_a_freeze(store, fake_kz, fake_papra):
+    """The gate points one way: it stops text being lost, not the column being improved."""
+    shrink_store(store, fake_kz, fake_papra, held=DEGRADED_TEXT)
+
+    assert await deliver(store, fake_papra, FULL_TEXT) == "delivered"
+    assert fake_papra.document["content"] == FULL_TEXT
+
+
+async def test_the_ratio_boundary_is_inclusive(store, fake_kz, fake_papra):
+    """Exactly `ratio` of what Papra holds is allowed; strictly less is refused.
+
+    A threshold with an off-by-one in the comparison direction is the kind of thing that turns a
+    blast-radius gate into a permanent one, and only a test at the boundary tells them apart.
+    """
+    shrink_store(store, fake_kz, fake_papra, held="a" * 1000, ratio="0.5")
+
+    assert await deliver(store, fake_papra, "b" * 500) == "delivered"
+
+    shrink_store(store, fake_kz, fake_papra, held="a" * 1000, ratio="0.5")
+    assert await deliver(store, fake_papra, "b" * 499) == SKIPPED_SHRINK
+
+
+async def test_fill_only_never_overwrites_a_non_empty_column_but_fills_an_empty_one(store, fake_kz,
+                                                                                   fake_papra):
+    """The operator's most conservative mode: this bridge only ever adds text to a blank column."""
+    shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT, policy="fill_only")
+
+    assert await deliver(store, fake_papra, "better text that is longer than what papra holds "
+                                            * 20) == SKIPPED_SHRINK
+    assert fake_papra.patched == []
+
+    shrink_store(store, fake_kz, fake_papra, held="", policy="fill_only")
+    assert await deliver(store, fake_papra, FULL_TEXT) == "delivered"
+
+
+async def test_allow_is_the_old_behaviour_and_a_real_escape_hatch(store, fake_kz, fake_papra):
+    """If the census says the archive is scans and truncation is not the risk, this must be
+    settable.
+
+    A policy with no honest off switch is a policy an operator cannot audit: they would have to read
+    this function to learn how to get the old behaviour out of the way.
+    """
+    shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT, policy="allow")
+
+    assert await deliver(store, fake_papra, DEGRADED_TEXT) == "delivered"
+    assert fake_papra.document["content"] == DEGRADED_TEXT
+    assert store.get_setting(CONTENT_SHRINK_REFUSALS_SETTING) is None
+    # An allowed write is not a refusal, and must not inflate the number the operator reads.
+
+
+async def test_replaced_bytes_may_legitimately_carry_shorter_text(store, fake_kz, fake_papra):
+    """A shorter text on *different* bytes is a document the user replaced, not a worse extraction.
+
+    Without this the gate would freeze a reference forever: the person swaps the file for a shorter
+    one, the bridge refuses every delivery after it, and from `check` that looks like a broken index
+    rather than a gate working on a premise that has stopped being true.
+    """
+    shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT,
+                 papra_hash="0" * 64)      # Papra now holds other bytes under the same id
+
+    assert await deliver(store, fake_papra, DEGRADED_TEXT) == "delivered"
+
+
+async def test_a_server_that_publishes_no_hash_is_treated_as_unchanged_bytes(store, fake_kz,
+                                                                             fake_papra):
+    """`originalSha256Hash` is optional in Papra's listing, and its absence must open nothing.
+
+    The hash is what distinguishes "the extractor got worse" from "the document changed". A server
+    that does not publish it cannot support that distinction, so the conservative reading has to be
+    the one that keeps the text.
+    """
+    shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT, papra_hash=None)
+
+    assert await deliver(store, fake_papra, DEGRADED_TEXT) == SKIPPED_SHRINK
+
+
+async def test_the_emptiness_guard_still_outranks_the_shrink_gate(store, fake_kz, fake_papra):
+    """A blank extraction is a different fault, recorded differently, and still refused first.
+
+    `extraction_empty` and the shrink counter must not be able to blur into one another: the first
+    says "the index holds nothing for this document", the second says "the index holds less than the
+    record does". Both refuse, and the ledger records only the first.
+    """
+    shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT)
+
+    assert await deliver(store, fake_papra, BLANK_PAGE) == "skipped-empty"
+    assert store.ledger_get(ORG, DOC_ID).delivered_sha == EMPTY_EXTRACTION_SHA
+    assert store.get_setting(CONTENT_SHRINK_REFUSALS_SETTING) is None
+
+
+async def test_refusals_accumulate_and_the_last_one_is_findable(store, fake_kz, fake_papra):
+    """A refusal nobody counts is a refusal that never happened.
+
+    The counter is cumulative and corpus-wide on purpose, and the last refusal carries the document
+    and both lengths: this bridge refusing to write is not a fault of the reference's, so charging
+    it to the row — the way refused PATCHes are charged — would retire references for our own
+    extractor
+    being worse, which is the misattribution this file already fixed once.
+    """
+    shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT)
+
+    for _ in range(3):
+        assert await deliver(store, fake_papra, DEGRADED_TEXT) == SKIPPED_SHRINK
+
+    assert store.get_setting(CONTENT_SHRINK_REFUSALS_SETTING) == "3"
+    last = json.loads(store.get_setting("content_shrink_last"))
+    assert last["papra_org_id"] == ORG and last["papra_document_id"] == DOC_ID
+    assert last["held_chars"] == len(FULL_TEXT) and last["new_chars"] == len(DEGRADED_TEXT)
+    assert last["policy"] == "refuse"
+
+
+@pytest.mark.parametrize("ratio", ["half", "", "0", "-1", "3", "1e999"])
+async def test_an_unusable_ratio_in_the_settings_row_falls_back_to_refusing(
+        ratio, store, fake_kz, fake_papra):
+    """A hand-edited settings row is a supported interface, and it must fail toward keeping text.
+
+    Both ways of being unusable matter, and they are different paths: a value that will not parse,
+    and a number that parses and is not a fraction. `3` is the dangerous one — loaded as written it
+    demands that a replacement hold three times the text already there, which refuses every delivery
+    including the first onto a blank column — and `0` turns the gate off while the readout still
+    prints `policy=refuse`. `load_config` refuses both at startup; the writer cannot rely on that,
+    because the settings table is the documented interface and any row in it is editable.
+    """
+    shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT, ratio=ratio)
+
+    assert await deliver(store, fake_papra, DEGRADED_TEXT) == SKIPPED_SHRINK
+    assert fake_papra.document["content"] == FULL_TEXT
+
+
+async def test_an_unknown_policy_name_fails_toward_the_default(store, fake_kz, fake_papra):
+    """The seed validates config, but the row is editable with a text editor.
+
+    A typo must not read as "the gate is off": the comparison is against the names this module
+    recognises, and anything else takes the default.
+    """
+    shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT, policy="refuse_me_not")
+
+    assert await deliver(store, fake_papra, DEGRADED_TEXT) == SKIPPED_SHRINK
+
+
+def test_the_policy_and_ratio_are_seeded_from_config(tmp_path):
+    """Config is the operator's interface; the settings rows are what the writer reads."""
+    from papra_suite.config import load_config
+    from papra_suite.pipeline import _sync_settings_from_config
+
+    config = load_config({**BASE_ENV, "DATA_DIR": str(tmp_path),
+                          "PAPRA_CONTENT_SHRINK_POLICY": "fill_only",
+                          "PAPRA_CONTENT_SHRINK_RATIO": "0.8"})
+    fresh = Store(tmp_path / "seed.db")
+    fresh.migrate()
+    try:
+        _sync_settings_from_config(fresh, config)
+        assert fresh.get_setting(CONTENT_SHRINK_POLICY_SETTING) == "fill_only"
+        assert fresh.get_setting(CONTENT_SHRINK_RATIO_SETTING) == "0.8"
+    finally:
+        fresh.close()
+
+
+def test_the_default_policy_refuses(tmp_path):
+    """The default is the non-destructive one, with no env var set anywhere."""
+    from papra_suite.config import load_config
+
+    config = load_config({**BASE_ENV, "DATA_DIR": str(tmp_path)})
+    assert config.content_shrink_policy == "refuse"
+    assert config.content_shrink_ratio == 0.5
+
 
 async def test_a_rebuild_between_the_read_and_the_patch_is_not_written_into_the_record(
         store, fake_papra, monkeypatch):
@@ -827,6 +1070,33 @@ async def test_a_row_that_never_recorded_a_delivery_records_one_without_writing(
     assert store.ledger_get(ORG, DOC_ID).delivered_sha == sha(KZ_TEXT)
 
 
+async def test_a_shorter_re_extraction_is_a_refusal_the_convergence_pass_reports(
+        store, fake_papra, fake_kz, caplog):
+    """The gate and the handover collide, and the collision is the point of the gate.
+
+    A re-index that produces materially shorter text — a model change, a page budget set too low, a
+    renderer that gave up on page three — is what the convergence pass would faithfully write into
+    Papra, destroying the longer text that was there. Under the default policy it is refused,
+    counted once in the corpus counter, and charged to neither the repair budget nor the reference.
+    This is
+    the behaviour an operator trades away with `PAPRA_CONTENT_SHRINK_POLICY=allow`, so it is pinned
+    here rather than discovered during a handover.
+    """
+    caplog.set_level(logging.WARNING, logger="papra_suite.indexing")
+    shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT)
+    # The index now answers with less text for the same document: a re-extraction that lost pages.
+    fake_kz.document = kz_doc(content=DEGRADED_TEXT)
+
+    result = await verify_once(store, fake_papra, fake_kz)
+
+    assert (result.diverged, result.repaired, result.suppressed) == (1, 0, 0)
+    assert fake_papra.patched == []
+    assert fake_papra.document["content"] == FULL_TEXT
+    assert store.get_setting(CONTENT_SHRINK_REFUSALS_SETTING) == "1"
+    assert store.ledger_get(ORG, DOC_ID).repair_count == 0
+    assert "will not replace" in caplog.text
+
+
 async def test_both_sides_are_read_fresh_on_every_pass(store, fake_papra, fake_kz):
     """Nothing is cached across passes, on either side.
 
@@ -836,6 +1106,14 @@ async def test_both_sides_are_read_fresh_on_every_pass(store, fake_papra, fake_k
     is here for.
     """
     open_gate(store)
+    # Pinned to `allow` on purpose. This test is about *which side is read* — nothing cached across
+    # passes — and the second half of it re-extracts the document into materially shorter text,
+    # which under the default policy is a refusal rather than a repair. That collision is real, and
+    # it is
+    # tested on its own in
+    # `test_a_shorter_re_extraction_is_a_refusal_the_convergence_pass_reports`; leaving this one to
+    # inherit the default would have it assert a refusal while claiming to assert a repair.
+    store.set_setting(CONTENT_SHRINK_POLICY_SETTING, "allow")
     indexed(store, fake_kz)
     fake_papra.document["content"] = PAPRA_TEXT
 

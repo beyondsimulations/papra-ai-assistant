@@ -441,7 +441,12 @@ and do not raise the flag until this exits `0`.
 - `PAPRA_INDEX_CONTENT_DELIVERY=true`, and **only** for the moment one bucket is under test
   (ATLAS — verify on the box: the Dokploy screen that holds the environment, whether the stack
   recreates the container or restarts it, and how long that takes)
-- restart, then `papra-suite check`
+- leave `PAPRA_CONTENT_SHRINK_POLICY` at its default `refuse` for this bucket. It is the only thing
+  between a degraded extraction and text that cannot be recovered, and Step 1.5's census is what tells
+  you whether to relax it — `allow` is the escape hatch, chosen with a number in hand, never to make a
+  `refused` count go quiet. If the bucket's documents are mostly ones Papra already holds good text
+  for, refusals are the expected outcome and the right one
+- restart, then `papra-suite check`, and read the `content shrink:` line before anything else
 
 **Expect**
 

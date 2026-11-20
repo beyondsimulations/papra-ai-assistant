@@ -50,9 +50,8 @@ from papra_suite.store import (
     CLEANUP_MAX_ATTEMPTS as CLEANUP_MAX_ATTEMPTS,
 )
 from papra_suite.store import (
-    DELIVERY_MAX_FAILURES as DELIVERY_MAX_FAILURES,
-)
-from papra_suite.store import (
+    CONTENT_SHRINK_POLICY_SETTING,
+    CONTENT_SHRINK_RATIO_SETTING,
     EMPTY_EXTRACTION_SHA,
     PROTECTION_FIELDS,
     Job,
@@ -60,6 +59,9 @@ from papra_suite.store import (
     Store,
     _iso,
     _require_store_utc_iso,
+)
+from papra_suite.store import (
+    DELIVERY_MAX_FAILURES as DELIVERY_MAX_FAILURES,
 )
 from papra_suite.store import (
     _now as _store_now,
@@ -374,6 +376,15 @@ TRUNCATION_MARKER = "…"
 DELIVERED = "delivered"
 SKIPPED_EMPTY = "skipped-empty"
 SKIPPED_CURRENT = "skipped-current"
+SKIPPED_SHRINK = "shrink-refused"
+
+# The shrink gate's three modes. Names are config values, so they are part of the operator-facing
+# interface and are matched exactly (see `_choice_env`): a typo must not read as the safe mode.
+SHRINK_POLICY_REFUSE = "refuse"
+SHRINK_POLICY_FILL_ONLY = "fill_only"
+SHRINK_POLICY_ALLOW = "allow"
+SHRINK_POLICIES = (SHRINK_POLICY_REFUSE, SHRINK_POLICY_FILL_ONLY, SHRINK_POLICY_ALLOW)
+DEFAULT_SHRINK_RATIO = 0.5
 
 
 def papra_document_is_deleted(document: dict) -> bool:
@@ -450,6 +461,75 @@ def _record_extraction_empty(store: Store, ref: LedgerRef, kz_doc: KzDocument,
                                  generation=generation)
 
 
+def shrink_policy(store: Store) -> str:
+    """The mode in force, defaulting to the one that cannot lose text.
+
+    Read from the settings row rather than passed in, for the same reason as the delivery flag: the
+    worker loop, the convergence pass, a webhook-triggered delivery and a CLI one-shot all reach
+    this code, and a policy that lives in a call site's arguments is a policy each path can quietly
+    differ on. An unrecognised value takes the default rather than the nearest match, because the
+    row is
+    editable with a text editor and `refuse_me` must not be read as `allow`.
+    """
+    value = (store.get_setting(CONTENT_SHRINK_POLICY_SETTING) or "").strip().lower()
+    return value if value in SHRINK_POLICIES else SHRINK_POLICY_REFUSE
+
+
+def shrink_ratio(store: Store) -> float:
+    """The fraction of Papra's current text a replacement must retain to be allowed.
+
+    A hand-edited row that is not a number, or is zero, negative, or above one, falls back to the
+    default. Falling back is not politeness: a ratio above one refuses every delivery including the
+    ones that add text, and a ratio of zero disables the gate — both are states an operator can type
+    by accident, and neither should silently decide what happens to the archive.
+    """
+    try:
+        value = float((store.get_setting(CONTENT_SHRINK_RATIO_SETTING) or "").strip())
+    except ValueError:
+        return DEFAULT_SHRINK_RATIO
+    return value if 0 < value <= 1 else DEFAULT_SHRINK_RATIO
+
+
+def _same_bytes(current: dict, ref: LedgerRef) -> bool:
+    """Whether Papra still holds the bytes this reference was indexed against.
+
+    `originalSha256Hash` is what separates the two ways text can get shorter: our extractor produced
+    less from the same file (a degraded run — refuse), or the person replaced the file with a
+    shorter document (a legitimate change — write). Papra does not have to publish that field, and
+    when it
+    does not, the answer is "same bytes": the absence of a discriminator must not open the gate.
+    """
+    published = current.get("originalSha256Hash")
+    return not published or published == ref.file_hash
+
+
+def _shrink_refusal_reason(store: Store, *, held: str, new: str, same_bytes: bool) -> str | None:
+    """Why this write would take text away from the record, or None if it may proceed.
+
+    The comparison is against what Papra holds **now**, never against `delivered_sha`: our own last
+    send is a fact about us, and the thing at risk is the column. Length is the measure because it
+    is the only one available on both sides without an interpretation of the text — this is a blast
+    radius gate, not a diff, and it deliberately says nothing about which of the two texts is
+    better. """
+    policy = shrink_policy(store)
+    if policy == SHRINK_POLICY_ALLOW:
+        return None
+    if not held.strip():
+        # Nothing to lose. This is also what keeps `fill_only` useful: a blank column is the case
+        # the whole feature exists to fill.
+        return None
+    if policy == SHRINK_POLICY_FILL_ONLY:
+        return (f"policy {SHRINK_POLICY_FILL_ONLY} does not overwrite a non-empty column "
+                f"({len(held)} characters held)")
+    if not same_bytes:
+        return None
+    threshold = shrink_ratio(store) * len(held)
+    if len(new) >= threshold:
+        return None
+    return (f"policy {SHRINK_POLICY_REFUSE} will not replace {len(held)} characters with "
+            f"{len(new)} on unchanged bytes (threshold {threshold:.0f})")
+
+
 async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocument, *,
                           generation: int) -> str:
     """Write Kreuzakt's text into Papra, unless doing so would lose text.
@@ -518,6 +598,24 @@ async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocumen
             f"index generation {generation} was superseded by {live_generation} before the write: "
             f"not writing text read from a destroyed index into papra://{ref.papra_org_id}/"
             f"{ref.papra_document_id}")
+
+    # The shrink gate, last thing before the write. Its position is the rule: it compares against
+    # the text read a moment ago from the same document it is about to replace, and Papra keeps no
+    # previous version of that column, so a write of materially shorter text is not a change that
+    # can be reviewed afterwards — it is the old text gone. A degraded extraction looks exactly like
+    # a
+    # successful delivery from here (200 from Papra, receipt written, document still "indexed"),
+    # which is why this is a refusal by default rather than a log line.
+    refusal = _shrink_refusal_reason(store, held=papra_content, new=kz_doc.content,
+                                     same_bytes=_same_bytes(current, ref))
+    if refusal is not None:
+        store.record_shrink_refusal(papra_org_id=ref.papra_org_id,
+                                    papra_document_id=ref.papra_document_id,
+                                    held_chars=len(papra_content), new_chars=len(kz_doc.content),
+                                    policy=shrink_policy(store))
+        logger.warning("not writing papra=%s/%s kreuzakt=%s: %s", ref.papra_org_id,
+                       ref.papra_document_id, kz_doc.id, refusal)
+        return SKIPPED_SHRINK
 
     try:
         await papra.update_content(ref.papra_org_id, ref.papra_document_id, kz_doc.content)
@@ -1127,6 +1225,14 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
                 counts["empty"] += 1
             elif outcome == SKIPPED_CURRENT:
                 pass    # raced: Papra holds our text now, which is the wanted end state
+            elif outcome == SKIPPED_SHRINK:
+                # Counted by `deliver_content` itself, in one place, so that a refusal reached by
+                # any of the four callers is in the same number. Charged to neither the repair
+                # budget
+                # nor the reference: nothing was written, and a shorter extraction is not the
+                # document's
+                # fault. `deliver_content` has already logged the document and both lengths.
+                pass
         after = (refs[-1].papra_org_id, refs[-1].papra_document_id)
         if len(refs) < VERIFY_PAGE_SIZE:
             break

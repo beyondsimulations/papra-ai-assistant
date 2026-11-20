@@ -41,6 +41,13 @@ class AppConfig:
     kreuzakt_base_url: str
     index_content_delivery: bool
     index_metadata_delivery: bool
+    # How much text a delivery may take away from Papra. Papra keeps no previous version of its
+    # `content` column, so the default is the one that cannot lose anything: refuse a materially
+    # shorter replacement and count it. `fill_only` never overwrites a non-empty column at all, and
+    # `allow` is the pre-gate behaviour, kept reachable on purpose — see the shrink gate in
+    # indexing.
+    content_shrink_policy: str
+    content_shrink_ratio: float
     legacy_workers: bool
     index_max_attempts: int
     index_search_scan_rows: int
@@ -263,6 +270,37 @@ def _positive_float_env(env: Mapping[str, str], name: str, default: float) -> fl
     return value
 
 
+def _choice_env(env: Mapping[str, str], name: str, default: str,
+                choices: tuple[str, ...]) -> str:
+    """One of a fixed set of words, refused by name rather than defaulted on a typo.
+
+    A policy knob that silently falls back would read as "the safe mode is on" to an operator who
+    typed `fill-only` with a hyphen, and the whole value of the knob is that its state is knowable.
+    The error names the accepted spellings, because the alternative is a config error that requires
+    reading this function to resolve.
+    """
+    raw = env.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw not in choices:
+        raise ConfigError(f"{name} must be one of {', '.join(choices)}, got: {raw!r}")
+    return raw
+
+
+def _fraction_env(env: Mapping[str, str], name: str, default: float) -> float:
+    """A share of something, strictly greater than zero and at most one.
+
+    The upper bound is the part operators get wrong: `2` reads as "twice as cautious" and lands as
+    "nothing shorter than twice the current text may ever be written", which is a gate that refuses
+    every delivery. NaN and infinities are refused for the reason `_positive_float_env` gives — they
+    load as plausible numbers and then make every comparison against them false.
+    """
+    value = _positive_float_env(env, name, default)
+    if value > 1:
+        raise ConfigError(f"{name} must be a fraction greater than 0 and at most 1, got: {value}")
+    return value
+
+
 def _bool_env(env: Mapping[str, str], name: str, default: bool) -> bool:
     """Strict: a flag that silently falls back on a typo would turn a disabled delivery
     switch into an enabled one (or the reverse) with no message."""
@@ -435,6 +473,9 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         kreuzakt_base_url=_optional_base_url(env, "PAPRA_KREUZAKT_URL",
                                              "http://kreuzakt:3000"),
         index_content_delivery=_bool_env(env, "PAPRA_INDEX_CONTENT_DELIVERY", False),
+        content_shrink_policy=_choice_env(env, "PAPRA_CONTENT_SHRINK_POLICY", "refuse",
+                                         ("refuse", "fill_only", "allow")),
+        content_shrink_ratio=_fraction_env(env, "PAPRA_CONTENT_SHRINK_RATIO", 0.5),
         index_metadata_delivery=_bool_env(env, "PAPRA_INDEX_METADATA_DELIVERY", False),
         # True keeps today's behaviour (the ocr/title loops run and the legacy index job
         # is enqueued); the handover sets it false to stop those producers for good.

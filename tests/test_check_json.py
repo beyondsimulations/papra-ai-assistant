@@ -98,7 +98,7 @@ def test_check_json_is_one_document_and_no_prose(monkeypatch, tmp_path, capsys):
     # assertion is what makes it a decision rather than a side effect.
     assert set(payload) == {
         "data_dir", "max_document_bytes", "senders", "events", "index", "index_unavailable",
-        "deletions", "oversized", "content_writer", "metadata_writer", "mcp"}
+        "deletions", "oversized", "content_writer", "metadata_writer", "content_shrink", "mcp"}
 
 
 def test_check_json_still_migrates_and_reports_the_data_dir(monkeypatch, tmp_path, capsys):
@@ -142,6 +142,54 @@ def test_the_json_index_counts_and_the_text_line_agree(monkeypatch, tmp_path, ca
             f"{stats['repairs_24h']} repairs(24h), {stats['cleanup_pending']} "
             f"cleanup-pending (failed {stats['cleanup_failed']}, "
             f"skipped {stats['cleanup_skipped']})") in text
+
+
+def test_the_shrink_gate_is_reported_in_both_renderings(monkeypatch, tmp_path, capsys):
+    """The mode in force is printed even when it has refused nothing.
+
+    During a handover the question is "what would this build do to my text if it ran now", and a
+    readout that only speaks up after a refusal cannot answer it. One read, two renderings, like
+    every other group here: the line and the payload must not be able to disagree about the mode.
+    """
+    _, text = _run(monkeypatch, tmp_path, capsys)
+    code, out = _run(monkeypatch, tmp_path, capsys, "--json")
+
+    assert code == 0
+    assert "content shrink: policy=refuse ratio=0.5 refused=0" in text
+    assert json.loads(out)["content_shrink"] == {"policy": "refuse", "ratio": 0.5,
+                                                 "refusals": 0, "last": None}
+
+
+def test_a_refusal_is_reported_with_the_document_it_concerned(monkeypatch, tmp_path, capsys):
+    """A count without a document is a statistic; the operator needs somewhere to look.
+
+    The last refusal carries the identity and both lengths because the counter is corpus-wide on
+    purpose — the refusal is not the reference's fault, so it is not charged to the row — and
+    without this suffix `refused=412` sends an operator to the database with no starting point.
+    """
+    from papra_suite.store import Store
+
+    store = Store(tmp_path / "state.db")
+    try:
+        store.migrate()
+        for _ in range(3):
+            store.record_shrink_refusal(papra_org_id="org_1", papra_document_id="doc-1",
+                                        held_chars=5600, new_chars=560, policy="refuse")
+        store.set_setting("content_shrink_policy", "fill_only")
+        store.set_setting("content_shrink_ratio", "0.8")
+    finally:
+        store.close()
+
+    _, text = _run(monkeypatch, tmp_path, capsys)
+    code, out = _run(monkeypatch, tmp_path, capsys, "--json")
+
+    assert code == 0
+    assert "content shrink: policy=fill_only ratio=0.8 refused=3 last=org_1/doc-1 " \
+           "(5600->560 chars)" in text
+    payload = json.loads(out)["content_shrink"]
+    assert payload["refusals"] == 3
+    assert payload["policy"] == "fill_only" and payload["ratio"] == 0.8
+    assert payload["last"]["papra_document_id"] == "doc-1"
 
 
 def test_the_json_counts_agree_with_the_store_itself(monkeypatch, tmp_path, capsys):

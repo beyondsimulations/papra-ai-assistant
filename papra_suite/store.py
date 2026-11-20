@@ -101,6 +101,14 @@ PROTECTION_FIELDS = ("name", "date", "notes")
 # own those fields, which is the one state this milestone is designed to prevent.
 TRUTHY_SETTING_VALUES = ("1", "true", "yes", "on")
 
+# The content-shrink gate: how much text this bridge may take away from Papra in one write.
+# Keys live here because they are settings rows, and the writer, the seed and `check` all read
+# them through this module; `indexing` imports them rather than re-declaring them.
+CONTENT_SHRINK_POLICY_SETTING = "content_shrink_policy"
+CONTENT_SHRINK_RATIO_SETTING = "content_shrink_ratio"
+CONTENT_SHRINK_REFUSALS_SETTING = "content_shrink_refusals"
+CONTENT_SHRINK_LAST_SETTING = "content_shrink_last"
+
 # sha256 of the empty string. Kreuzakt returning no text is a *fact about the
 # document*, and `extraction_empty` in `ledger_stats` is the operator's only
 # window onto how often that happens (§9's quality signal for the extractor).
@@ -751,6 +759,45 @@ class Store:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, value),
             )
+
+    def record_shrink_refusal(self, *, papra_org_id: str, papra_document_id: str,
+                              held_chars: int, new_chars: int, policy: str) -> int:
+        """Count a content write this bridge refused to make, and stamp which document it was.
+
+        A refusal that is not counted is a refusal that never happened. Nothing downstream notices:
+        the writer returns an ordinary outcome, Papra was never asked, and the only trace is a log
+        line in a container that rotates. This is the number that says "Papra holds text the index
+        disagrees with, and we are choosing not to overwrite it" — the one state where the two
+        services are deliberately out of step.
+
+        Cumulative and corpus-wide rather than a column on the reference, on purpose. Papra keeps no
+        previous version of `content`, so refusing is the wanted outcome, not a fault to be retried
+        away; charging it to the row the way refused PATCHes are charged would retire references for
+        our own extractor having produced less, which is the misattribution `delivery_failures` was
+        corrected for once already. The last refusal carries the identity and both lengths because
+        `check` is the only view an operator has, and "4 refusals" without a document to open is not
+        actionable.
+
+        Returns the new total. A settings row edited into nonsense is treated as zero rather than an
+        error: the refusal has to be recorded whatever the bookkeeping looks like.
+        """
+        payload = json.dumps({"papra_org_id": papra_org_id, "papra_document_id": papra_document_id,
+                              "held_chars": int(held_chars), "new_chars": int(new_chars),
+                              "policy": policy, "at": _iso(datetime.now(UTC))}, sort_keys=True)
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT value FROM settings WHERE key = ?",
+                                     (CONTENT_SHRINK_REFUSALS_SETTING,)).fetchone()
+            try:
+                total = int((row["value"] if row else "0").strip())
+            except ValueError:
+                total = 0
+            total += 1
+            for key, value in ((CONTENT_SHRINK_REFUSALS_SETTING, str(total)),
+                               (CONTENT_SHRINK_LAST_SETTING, payload)):
+                self._conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?)"
+                    " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+        return total
 
     def list_setting_keys(self, *, prefix: str | None = None) -> list[str]:
         """Every key in `settings`, optionally only those starting with `prefix`.

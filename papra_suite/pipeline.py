@@ -19,7 +19,13 @@ from papra_suite.llm_client import LLMClient
 from papra_suite.ocr import OCR_SYSTEM_PROMPT, assemble_markdown, page_count, render_page
 from papra_suite.oversized import clear_oversized_skip, record_oversized_skip
 from papra_suite.papra_client import PapraClient
-from papra_suite.store import TRUTHY_SETTING_VALUES, Job, Store
+from papra_suite.store import (
+    CONTENT_SHRINK_POLICY_SETTING,
+    CONTENT_SHRINK_RATIO_SETTING,
+    TRUTHY_SETTING_VALUES,
+    Job,
+    Store,
+)
 from papra_suite.titles import generate_title
 
 logger = logging.getLogger(__name__)
@@ -614,6 +620,12 @@ def _sync_settings_from_config(store: Store, config) -> None:
                                   and indexing.METADATA_DELIVERY_IMPLEMENTED) else "false")
     store.set_setting(LEGACY_WORKERS_SETTING,
                       "true" if config.legacy_workers else "false")
+    # The shrink policy travels the same road as the delivery flags: config is where the operator
+    # states it, the settings row is what the writer reads, so a daemon, a CLI one-shot and a worker
+    # loop cannot disagree about how much text a write is allowed to take away. Values are already
+    # validated by `load_config`, which is why they are written through rather than re-checked here.
+    store.set_setting(CONTENT_SHRINK_POLICY_SETTING, config.content_shrink_policy)
+    store.set_setting(CONTENT_SHRINK_RATIO_SETTING, str(config.content_shrink_ratio))
 
 
 async def _poll_loop(store: Store, papra: PapraClient, mailbox, *,

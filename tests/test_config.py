@@ -688,6 +688,45 @@ def test_a_float_knob_refuses_the_values_that_are_not_quantities(tmp_path, name,
         load_config({**BASE_ENV, "DATA_DIR": str(tmp_path), name: value})
 
 
+@pytest.mark.parametrize("value", ["policy", "fill-only", "refuse_me", "true", "0.5"])
+def test_the_content_shrink_policy_refuses_a_name_it_does_not_have(tmp_path, value):
+    """A policy knob that defaults on a typo is a knob that silently turns itself off.
+
+    `fill-only` with a hyphen is the misspelling an operator types without looking, and a silent
+    fallback to the default would be harmless here only by luck: the default is the safe mode, so
+    the same laziness on a knob whose default is permissive would ship a gate that never fires. The
+    refusal names the accepted spellings so it is fixable from the error alone.
+    """
+    with pytest.raises(ConfigError, match="PAPRA_CONTENT_SHRINK_POLICY"):
+        load_config({**BASE_ENV, "DATA_DIR": str(tmp_path),
+                     "PAPRA_CONTENT_SHRINK_POLICY": value})
+
+
+@pytest.mark.parametrize("value", ["refuse", "fill_only", "allow"])
+def test_every_documented_shrink_policy_loads(tmp_path, value):
+    load_config({**BASE_ENV, "DATA_DIR": str(tmp_path), "PAPRA_CONTENT_SHRINK_POLICY": value})
+
+
+@pytest.mark.parametrize("value", ["0", "-0.5", "1.5", "2", "nan", "inf", "fifty"])
+def test_the_content_shrink_ratio_refuses_what_is_not_a_fraction(tmp_path, value):
+    """The upper bound matters as much as the lower one.
+
+    `PAPRA_CONTENT_SHRINK_RATIO=2` reads as "be twice as careful" and means "a replacement must
+    retain twice the text already there", i.e. every delivery that does not lengthen the column is
+    refused, including the very first one onto a blank document. A knob whose plausible misuse is
+    "nothing works" is refused at startup rather than discovered against a backfill.
+    """
+    with pytest.raises(ConfigError, match="PAPRA_CONTENT_SHRINK_RATIO"):
+        load_config({**BASE_ENV, "DATA_DIR": str(tmp_path), "PAPRA_CONTENT_SHRINK_RATIO": value})
+
+
+def test_one_is_a_legal_ratio_because_it_demands_no_growth(tmp_path):
+    """1.0 means "never shorter than what is there", which is `fill_only` in the limit."""
+    config = load_config({**BASE_ENV, "DATA_DIR": str(tmp_path),
+                          "PAPRA_CONTENT_SHRINK_RATIO": "1"})
+    assert config.content_shrink_ratio == 1.0
+
+
 def test_sweep_interval_zero_still_means_do_not_sweep(tmp_path):
     """The deliberate exception, kept deliberate.
 
