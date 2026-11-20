@@ -98,7 +98,8 @@ def test_check_json_is_one_document_and_no_prose(monkeypatch, tmp_path, capsys):
     # assertion is what makes it a decision rather than a side effect.
     assert set(payload) == {
         "data_dir", "max_document_bytes", "senders", "events", "index", "index_unavailable",
-        "deletions", "oversized", "content_writer", "metadata_writer", "content_shrink", "mcp"}
+        "deletions", "oversized", "content_writer", "metadata_writer", "content_shrink",
+        "index_target", "mcp"}
 
 
 def test_check_json_still_migrates_and_reports_the_data_dir(monkeypatch, tmp_path, capsys):
@@ -142,6 +143,119 @@ def test_the_json_index_counts_and_the_text_line_agree(monkeypatch, tmp_path, ca
             f"{stats['repairs_24h']} repairs(24h), {stats['cleanup_pending']} "
             f"cleanup-pending (failed {stats['cleanup_failed']}, "
             f"skipped {stats['cleanup_skipped']})") in text
+
+
+def _seed_settings(tmp_path, **settings):
+    from papra_suite.store import Store
+
+    store = Store(tmp_path / "state.db")
+    try:
+        store.migrate()
+        for key, value in settings.items():
+            store.set_setting(key, value)
+    finally:
+        store.close()
+
+
+def test_a_listener_that_cannot_start_is_exit_two(monkeypatch, tmp_path, capsys):
+    """`enabled but refused` is a configuration error, and the exit code has to say so.
+
+    Measured before this test existed: the line reads `mcp: enabled but refused: refusing to bind
+    0.0.0.0:8765: …` and `check` returns 0. A deploy driven by `papra-suite check && …`, which is
+    how this suite is operated over ssh, therefore reports success and then sits with a container
+    that will not come up. `check` already exits 2 for the two-writer configuration and for an
+    unparseable `PAPRA_MCP_URL`; a listener the operator asked for and the code will not build is
+    the same class of fact, said more quietly.
+    """
+    _seed_settings(tmp_path, mcp_server_enabled="1")
+    monkeypatch.setenv("PAPRA_MCP_HOST", "0.0.0.0")
+    monkeypatch.setenv("PAPRA_MCP_URL", "https://x.ts.net")
+
+    code, text = _run(monkeypatch, tmp_path, capsys)
+
+    assert "enabled but refused" in text, text
+    assert code == 2, "a refused listener printed its refusal and reported success"
+
+    code_json, out = _run(monkeypatch, tmp_path, capsys, "--json")
+    assert code_json == 2, "the machine surface must fail the same way the terminal does"
+    assert json.loads(out)["mcp"]["state"] == "refused"
+
+
+def test_enabled_without_a_public_url_is_exit_two(monkeypatch, tmp_path, capsys):
+    """The other half of the refusal, and the one an operator reaches for by accident.
+
+    The non-loopback case above needs a deliberate permission row. This one is a single `papra-suite
+    mcp --enable` on a box where the tailscale measurement (runbook Step 0b) has not been done yet,
+    which is exactly what an operator doing the steps out of order produces. It is refused because
+    the Host and Origin allow-lists are built from the public URL, so with no URL the listener
+    cannot tell which requests are addressed to it. Exit 0 here would report a listener that is
+    coming.
+    """
+    _seed_settings(tmp_path, mcp_server_enabled="1")
+
+    code, text = _run(monkeypatch, tmp_path, capsys)
+
+    assert "enabled but refused" in text, text
+    assert code == 2, text
+
+
+def test_a_disabled_listener_is_still_exit_zero(monkeypatch, tmp_path, capsys):
+    """The counterpart: "nothing listens" is a supported state and the default one.
+
+    Without this the previous test could be satisfied by failing `check` on anything mentioning the
+    listener, which would break every deployment that does not run one.
+    """
+    code, text = _run(monkeypatch, tmp_path, capsys)
+
+    assert "mcp: disabled" in text
+    assert code == 0
+
+
+def test_a_listener_that_can_start_is_exit_zero(monkeypatch, tmp_path, capsys):
+    _seed_settings(tmp_path, mcp_server_enabled="1")
+    monkeypatch.setenv("PAPRA_MCP_URL", "https://x.ts.net")
+
+    code, text = _run(monkeypatch, tmp_path, capsys)
+
+    assert "mcp: enabled on 127.0.0.1" in text
+    assert code == 0
+
+
+def test_the_index_target_is_reported_and_says_whether_it_was_named(monkeypatch, tmp_path,
+                                                                    capsys):
+    """Which index this build would talk to, and whether the operator is the one who said so.
+
+    `PAPRA_KREUZAKT_URL` unset does not mean "no index": the parser falls back to the container
+    address and there is no no-index mode. So the value alone is not the truth — a readout printing
+    `http://kreuzakt:3000` cannot be told apart from one where that
+    address was typed on purpose, and
+    that difference is the difference between "the index is on the
+    suite network" and "I pointed this
+    build at something".
+
+    Printing it is not a reachability claim, and the line says it is not: `check` opens no Kreuzakt
+    client, which is the property runbook A.1b documents and which this keeps.
+    """
+    _, text = _run(monkeypatch, tmp_path, capsys)
+    code, out = _run(monkeypatch, tmp_path, capsys, "--json")
+
+    assert code == 0
+    assert "index target: http://kreuzakt:3000 (default)" in text
+    assert "not contacted by this command" in text
+    group = json.loads(out)["index_target"]
+    assert group["base_url"] == "http://kreuzakt:3000"
+    assert group["from_env"] is False
+    assert group["contacted"] is False
+
+
+def test_an_index_target_the_operator_named_says_so(monkeypatch, tmp_path, capsys):
+    """The other half: naming it must be visible, not silently identical to the fallback."""
+    monkeypatch.setenv("PAPRA_KREUZAKT_URL", "http://127.0.0.1:12400")
+    _, text = _run(monkeypatch, tmp_path, capsys)
+    _code, out = _run(monkeypatch, tmp_path, capsys, "--json")
+
+    assert "index target: http://127.0.0.1:12400 (PAPRA_KREUZAKT_URL)" in text
+    assert json.loads(out)["index_target"]["from_env"] is True
 
 
 def test_the_shrink_gate_is_reported_in_both_renderings(monkeypatch, tmp_path, capsys):

@@ -96,7 +96,7 @@ trust boundary is verified for a specific provider.
 
 | Command | |
 |---|---|
-| `papra-suite check [--json]` | config + migrations, the parsed allow-list, and what was refused in the last 24 h; `--json` prints the same readout as one document for a script; changes nothing |
+| `papra-suite check [--json]` | config + migrations, the parsed allow-list, the handover state, and what was refused in the last 24 h; `--json` prints the same readout as one document for a script; exits 2 when the configuration cannot run as written; changes nothing |
 | `papra-suite serve` | pollers, OCR and title workers, sweep loop |
 | `papra-suite replay --mailbox-id ID [--from-uid N] [--dry-run]` | rewind the poll cursor |
 | `papra-suite events [--limit N] [--mailbox-id ID] [--kind K] [--since YYYY-MM-DD] [--json]` | why messages and attachments were **not** ingested |
@@ -914,6 +914,15 @@ ordered operation:
    step 3's proof is for is the interval the refusal cannot see — a queue that is half
    drained while the loops have already stopped claiming, which nothing refuses for you.
 
+**The row is not a kill switch mid-process, and the handover order is what makes that safe.**
+`serve` decides whether to start the legacy OCR and title loops from `PAPRA_LEGACY_WORKERS` at
+startup, while `deliver_content` reads `legacy_workers` from the `settings` row on every write.
+`_sync_settings_from_config` rewrites the row from the environment at every start, and the
+two-writer refusal checks the pair the process is actually running with, so restarting into
+`PAPRA_LEGACY_WORKERS=false` is the switch. Editing the row by hand beside a running `serve` instead
+opens both writers for the life of that process — which is why step 3 is a restart followed by a
+read of the same command, not an update of a value.
+
 **How much text a delivery may take away.** Papra keeps no previous version of `content`: an
 overwrite is not a change you can review afterwards, it is the old text gone. That makes one
 question different in kind from the two switches above, and the bridge answers it before it writes.
@@ -951,7 +960,17 @@ index: 118 refs, 112 current, 6 stale, 0 unledgered, 96 delivered, 3 extraction-
 content writer: suite ocr worker (legacy)
 metadata writer: suite title worker (legacy)
 content shrink: policy=refuse ratio=0.5 refused=0
+index target: http://kreuzakt:3000 (default) — not contacted by this command
+mcp: disabled (…), tokens: 3 active, 1 revoked
 ```
+
+**Exit code: 0 or 2, and 2 means the configuration cannot run as written.** Two-writer content or
+metadata handovers, an unparseable URL, and a listener that is `enabled but refused` (a non-loopback
+bind without the permission row, or the enabled flag with no `PAPRA_MCP_URL`) all exit 2, in
+`--json` as well as in the terminal, where the payload is still complete and parseable. Everything the
+readout merely *reports* — a disabled listener, backlog, stale bindings, refusals counted in a pass —
+exits 0, because `papra-suite check && …` is how this suite is driven over ssh and a chain that fails
+on information stops being usable as a gate.
 
 - `refs` counts every row the ledger has ever held, deletions and stale bindings included;
   `current` those bound to the live index generation; `delivered` those we last recorded
@@ -1001,6 +1020,12 @@ content shrink: policy=refuse ratio=0.5 refused=0
   the document, the characters held and the characters offered. A non-zero count is either the gate
   saving text or the wrong policy for this corpus — `check` cannot tell you which, and that is the
   point of showing it next to the writer lines rather than in a log nobody reads.
+- `index target:` names the Kreuzakt index this build would talk to, and says whether the operator
+  named it or the fallback did (`(default)` means `PAPRA_KREUZAKT_URL` is unset, which is **not** "no
+  index" — there is no no-index mode). It closes half of what the runbook's A.1b says `check` cannot
+  answer and keeps the other half: no client is opened, so an unreachable index and a reachable one
+  look identical here, on purpose. The authority on whether the index is working is
+  `papra-suite jobs --kind index --drain`, not this line.
 - `protected_name/date/notes` count the fields this bridge has stopped writing because Papra
   holds a value it cannot attribute to itself — usually a rename or a note the user typed.
   Protection is permanent and carries no record of *why* it was set, so one legitimate rename

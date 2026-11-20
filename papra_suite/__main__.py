@@ -532,6 +532,55 @@ def _content_shrink_line(group: dict) -> str:
             f"refused={group['refusals']}{tail}")
 
 
+def _check_exit_code(facts: dict) -> int:
+    """2 when the configuration asks for something this build will not do, 0 otherwise.
+
+    `check` already exits 2 before this point for a two-writer configuration and for an unparseable
+    URL. What it used to print and pass over is a listener that is **enabled but refused**: a
+    non-loopback bind without the permission row, or the enabled flag with no public URL to build
+    the Host and Origin allow-lists from. The line named the refusal and the status said nothing, so
+    `papra-suite check && restart` — which is how this suite is driven over ssh — reported success
+    and then sat with a container that would not come up.
+
+    The scope of the claim is **the environment and the settings this invocation was run with**, and
+    that matters because this is a gate. `mcp_server_enabled` is a `settings` row, so `check` and
+    `serve` cannot disagree about it; `PAPRA_MCP_HOST` and `PAPRA_MCP_URL` are environment, so a
+    shell that does not carry the service's environment can report a different listener than the
+    container will build. Run `check` where the service runs.
+
+    Two states stay green on purpose. A disabled listener is the default and a supported choice, and
+    every other group in this readout is information rather than a refusal: this is not "check found
+    something interesting", it is "the configuration cannot run as written".
+    """
+    if (facts.get("mcp") or {}).get("state") == "refused":
+        return 2
+    return 0
+
+
+def _index_target_facts(config) -> dict:
+    """Which index this build would talk to, and whether the operator named it.
+
+    The second field is the point. `PAPRA_KREUZAKT_URL` unset is not "no index": `load_config` falls
+    back to the container address, and no code path implements a no-index mode. Printing the value
+    alone lets an operator read the fallback as their own choice — or read "no index" into an unset
+    variable, which is the mistake this group exists to make impossible.
+
+    `contacted` is always false and says so. `check` opens no Kreuzakt client, which is what lets it
+    answer on a machine whose network is down (runbook A.1b); this reports configuration, and a
+    configuration that is reachable and one that is not look identical here on purpose.
+    """
+    return {"base_url": config.kreuzakt_base_url,
+            "from_env": bool(getattr(config, "kreuzakt_url_from_env", False)),
+            "contacted": False}
+
+
+def _index_target_line(group: dict) -> str:
+    """`index target: http://kreuzakt:3000 (default) — not contacted by this command`."""
+    origin = "PAPRA_KREUZAKT_URL" if group["from_env"] else "default"
+    return (f"index target: {group['base_url']} ({origin}) "
+            "— not contacted by this command")
+
+
 def _check_facts(store, config) -> dict:
     """Every read `check` performs, taken once, in one place.
 
@@ -580,6 +629,7 @@ def _check_facts(store, config) -> dict:
         facts["index_unavailable"] = type(error).__name__
 
     facts["content_shrink"] = _content_shrink_facts(store)
+    facts["index_target"] = _index_target_facts(config)
 
     deletion: dict = {"stamp": store.get_setting(indexing.LAST_DELETION_PASS_SETTING),
                       "set_aside": None, "set_aside_stale": False,
@@ -730,9 +780,13 @@ def main() -> int:
             # The machine surface exists for the corpus backfill: extraction costs minutes a page,
             # so "how far along" is a question worth asking on a timer. Everything that could have
             # made this command print a warning instead of a document already returned non-zero
-            # above, so stdout is one JSON value and nothing else.
+            # above, so stdout is one JSON value and nothing else. The
+            # exit code can still be 2, from
+            # a refusal that is inside the document rather than a complaint about it: the payload is
+            # complete and parseable either way, and a script that only reads stdout would otherwise
+            # never learn that the listener it is waiting for will not start.
             print(_dump_json(facts))
-            return 0
+            return _check_exit_code(facts)
         print(f"config ok; store migrated; data dir: {facts['data_dir']}")
         # Printed last because it is the line that answers "why is nothing
         # arriving?": an empty allow-list denies every sender by design.
@@ -744,8 +798,9 @@ def main() -> int:
         print(_content_writer_line(facts["content_writer"]))
         print(_metadata_writer_line(facts["metadata_writer"]))
         print(_content_shrink_line(facts["content_shrink"]))
+        print(_index_target_line(facts["index_target"]))
         print(_mcp_line(facts["mcp"]))
-        return 0
+        return _check_exit_code(facts)
 
     if args.command == "replay":
         from papra_suite.store import Store

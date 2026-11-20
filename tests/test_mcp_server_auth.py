@@ -147,8 +147,9 @@ def initialize_headers(token=None, host=HOST):
     return headers
 
 
-def initialize(client, token, host=HOST):
-    response = client.post("/mcp", headers=initialize_headers(token, host),
+def initialize(client, token, host=HOST, path="/mcp"):
+    """`path` exists so the trailing-slash spelling can be proven equal, not merely similar."""
+    response = client.post(path, headers=initialize_headers(token, host),
                            json=envelope("initialize", {
                                "protocolVersion": "2025-11-25", "capabilities": {},
                                "clientInfo": {"name": "pytest", "version": "0"}}))

@@ -127,6 +127,13 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 #: "stable, sanitised codes"; a Kreuzakt body is neither, and it is not ours to relay.
 UPSTREAM_MESSAGE_LIMIT = 180
 
+#: The one path the MCP endpoint is served on. `streamable_http_app()` mounts it, and the name
+#: exists so `TrailingSlashMiddleware` can normalise the trailing-slash form without repeating the
+#: literal. If the SDK ever moves the endpoint, `tests/test_mcp_redirect_scheme.py` fails: the
+#: normaliser stops matching, and the redirect it removed comes back.
+
+MCP_PATH = "/mcp"
+
 #: The peers whose `X-Forwarded-*` headers this listener believes, and the only reason
 #: `proxy_headers` is switched on: the deployment is `tailscale serve` in front of 127.0.0.1, so a
 #: same-host proxy is the one caller allowed to say "the client actually spoke https". Without it a
@@ -958,7 +965,57 @@ def build_mcp_app(store: LedgerReader, papra: PapraReader, kz: KreuzaktReader, *
     app = server.streamable_http_app(transport_security=security, host=host)
     # Outermost, so a request with a Host nobody named is answered before it is authenticated.
     app.add_middleware(HostOriginFirstMiddleware, security=security)
+    # Added last, so it runs outermost: the request is canonicalised before the security layer reads
+    # it, and `HostOriginFirstMiddleware` never has to consider a path spelling it did not judge.
+    app.add_middleware(TrailingSlashMiddleware, path=MCP_PATH)
     return app
+
+
+class TrailingSlashMiddleware:
+    """Present `/mcp/` to the app as `/mcp`, so the endpoint has one spelling and no redirect.
+
+    Starlette's slash redirect builds its `Location` from the **inbound** request. In this
+    deployment the inbound request is plain http on loopback behind `tailscale serve`, and the real
+    scheme travels only in `X-Forwarded-Proto`, so `GET /mcp/` answered `location: http://…` — a
+    downgrade a client is right to refuse. `proxy_headers` with `FORWARDED_ALLOW_IPS` is the
+    mitigation uvicorn offers (and `uvicorn_config_kwargs` asserts it is configured), but it depends
+    on the proxy actually sending that header, which is a deployment fact nobody here has measured.
+    The measured failure is total and method-specific: the localhost tests all pass, and the proxied
+    `GET` fails.
+
+    Removing the redirect rather than correcting its scheme needs no deployment knowledge at all,
+    and it keeps a redirect off an endpoint whose clients POST stateful JSON-RPC to it. Turning
+    `redirect_slashes` off instead would have been worse: `POST /mcp/` already reached the handler
+    while `GET /mcp/` was redirected, so that switch trades a path that works today for a fix on a
+    path that does not.
+
+    **Plain ASGI middleware, not a wrapper around the app object**, so `build_mcp_app` keeps
+    returning the `Starlette` application its annotation promises. A wrapper hid `.routes`, which
+    `test_the_listener_serves_one_route_and_no_other` reads to prove there is no second,
+    unauthenticated door; forwarding that one attribute would have left the interface lying.
+
+    **Exact match, and nothing else**: no prefix matching, no slash-stripping on other paths, no URL
+    decoding, no case folding. This runs outside the bearer gate, and every extra rule there is
+    another way for the request the security layer judged to differ from the one the handler
+    answered. `tests/test_mcp_redirect_scheme.py` asserts the forwarding field by field against a
+    recording app.
+
+    `raw_path` follows only when it held exactly the path being rewritten, because a deployment
+    mounted under a prefix carries that prefix there, and overwriting it wholesale would discard the
+    mount.
+    """
+
+    def __init__(self, app, *, path: str) -> None:
+        self.app = app
+        self.path = path
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") in ("http", "websocket") and scope.get("path") == self.path + "/":
+            raw = scope.get("raw_path")
+            scope = {**scope, "path": self.path}
+            if raw is None or raw == (self.path + "/").encode("ascii"):
+                scope["raw_path"] = self.path.encode("ascii")
+        await self.app(scope, receive, send)
 
 
 def mcp_listener_requested(store: Store) -> bool:

@@ -39,6 +39,11 @@ class AppConfig:
     # The index bridge. Both delivery flags default False: the bridge lands write-nothing,
     # and content/metadata write-back are switched on deliberately, per flag.
     kreuzakt_base_url: str
+    # Whether `PAPRA_KREUZAKT_URL` was set at all, as distinct from what it was set to. Unsetting it
+    # is not "no index" — the value above falls back to the container address, and there is no
+    # no-index mode in the code — so `check` needs the distinction to avoid printing a fallback as
+    # though the operator had chosen it.
+    kreuzakt_url_from_env: bool
     index_content_delivery: bool
     index_metadata_delivery: bool
     # How much text a delivery may take away from Papra. Papra keeps no previous version of its
@@ -472,6 +477,7 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         allowed_senders=allowed_senders,
         kreuzakt_base_url=_optional_base_url(env, "PAPRA_KREUZAKT_URL",
                                              "http://kreuzakt:3000"),
+        kreuzakt_url_from_env=bool(env.get("PAPRA_KREUZAKT_URL", "").strip()),
         index_content_delivery=_bool_env(env, "PAPRA_INDEX_CONTENT_DELIVERY", False),
         content_shrink_policy=_choice_env(env, "PAPRA_CONTENT_SHRINK_POLICY", "refuse",
                                          ("refuse", "fill_only", "allow")),

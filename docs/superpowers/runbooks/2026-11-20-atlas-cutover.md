@@ -446,7 +446,11 @@ and do not raise the flag until this exits `0`.
   you whether to relax it — `allow` is the escape hatch, chosen with a number in hand, never to make a
   `refused` count go quiet. If the bucket's documents are mostly ones Papra already holds good text
   for, refusals are the expected outcome and the right one
-- restart, then `papra-suite check`, and read the `content shrink:` line before anything else
+- restart, then `papra-suite check`, and read the `content shrink:` line before anything else. Note
+  that `check` exits **2** when the listener is `enabled but refused` (for example `mcp_server_enabled=1`
+  while the tailscale measurement in Step 0b has not been done and no public URL is set), so a step
+  written as `papra-suite check && …` stops here on purpose rather than restarting onto a listener that
+  will not come up
 
 **Expect**
 
