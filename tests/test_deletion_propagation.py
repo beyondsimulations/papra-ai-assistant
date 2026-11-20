@@ -1114,6 +1114,49 @@ def _live_refs(store, org: str = ORG):
             if ref.deleted_at is None]
 
 
+# --- the candidate walk has to page the ledger as well as the listing ---------------
+
+async def test_the_candidate_walk_pages_the_ledger_and_not_only_the_listing(store, papra,
+                                                                            index, monkeypatch):
+    """Five trashed documents at two rows a ledger page: the second page has to be asked for.
+
+    The listing half of this comparison has a fixture that moves its page size (`small_pages`)
+    and the walk tests use it; the ledger half had nothing, because `_walk_org_refs` pages
+    `ledger_org_refs` at `VERIFY_PAGE_SIZE`, which is a hundred, and nothing here seeds a hundred
+    references. A walk that stopped after the first ledger page would propose two candidates out
+    of five, mark the two it had seen, and leave the bucket looking reconciled — an inference from
+    absence built on half a read.
+
+    The spy is what turns the passing count into a statement about the cursor. Five rows under a
+    cap of twenty says the pass saw five; the cursors it handed the store say it saw them by
+    asking for the page after the last key it held, which is the behaviour a later change to the
+    page size or the limit could quietly make this test stop exercising while it stayed green.
+    """
+    monkeypatch.setattr(indexing, "VERIFY_PAGE_SIZE", 2)
+    ids = seed_deleted_in_papra(store, papra, count=5)
+
+    cursors: list = []
+    real = store.ledger_org_refs
+
+    def spy(*, org_id, after=None, limit=100):
+        cursors.append(after)
+        return real(org_id=org_id, after=after, limit=limit)
+
+    monkeypatch.setattr(store, "ledger_org_refs", spy)
+
+    result = await indexing.reconcile_deletions(store, papra, index)
+
+    assert result.aborted is False
+    assert result.refs_marked == len(ids)          # five rows, three pages of two
+    for document_id in ids:
+        assert store.ledger_get(ORG, document_id).deleted_at is not None
+    assert cursors[0] is None
+    # every cursor is the last key of the page before it: the walk advances by keyset rather
+    # than by having run out of cap, which is the difference between covering and stopping.
+    assert cursors[1:] == [(ORG, "doc-001"), (ORG, "doc-003")]
+    assert _live_refs(store) == []                 # the bucket holds nothing live any more
+
+
 # --- the blast radius (Y5) --------------------------------------------------------
 
 async def test_deletion_pass_is_capped_per_pass(store, papra, index, caplog):
@@ -1387,6 +1430,51 @@ async def test_the_probe_clears_every_reference_bound_to_a_destroyed_document(st
 
     assert store.ledger_get(ORG, "doc-1").kreuzakt_id is None
     assert store.ledger_get(OTHER_ORG, "doc-2").kreuzakt_id is None
+
+
+async def test_the_liveness_probe_pages_the_ledger_and_reads_every_binding_of_the_bucket(
+        store, papra, index, monkeypatch):
+    """Five bindings, two rows a ledger page: the walk comes back for rows three to five.
+
+    The listing side of this pass has a fixture that moves its page size (`small_pages`) and the
+    walk tests use it; this walk — the probe's own read of `ledger_delivered_refs`, paged at
+    `VERIFY_PAGE_SIZE`, which is a hundred — had nothing, because no test seeds a hundred
+    bindings. The population its cursor hides is the one this probe exists to clear: a binding
+    that stayed pointed at a Kreuzakt id answering 404 keeps resolving to nothing, and a pass that
+    read its first page and then stamped the interval would report a corpus two fifths of which it
+    had ever looked at, and not look again until the cadence turned.
+
+    The ids are asserted as a set rather than as a read count, because a count is also satisfied
+    by asking twice about the same two documents; the set names which documents the walk reached.
+    The cursors are asserted because the probe unbinds the rows it judges *during* the walk, and a
+    keyset that survived its own writes is what makes the second page the rows behind the first
+    rather than a repeat of it.
+    """
+    monkeypatch.setattr(indexing, "VERIFY_PAGE_SIZE", 2)
+    for number in range(5):
+        seed_reference(store, papra, document_id=f"doc-00{number}",
+                       file_hash=f"{number:064x}", kreuzakt_id=200 + number)
+    index.missing_document_ids = set(range(200, 205))   # the index has forgotten all five
+
+    cursors: list = []
+    real = store.ledger_delivered_refs
+
+    def spy(*, generation, after=None, org_ids=None, limit=100):
+        cursors.append(after)
+        return real(generation=generation, after=after, org_ids=org_ids, limit=limit)
+
+    monkeypatch.setattr(store, "ledger_delivered_refs", spy)
+
+    probed = await indexing.probe_index_liveness(store, index, store.get_generation())
+
+    asked = {int(route.rsplit("/", 1)[1]) for method, route in index.calls
+             if method == "GET" and route.startswith("/api/documents/")}
+    assert probed == 5                            # every binding got a verdict
+    assert asked == set(range(200, 205)), "the probe stopped with the first ledger page"
+    assert cursors[0] is None
+    assert cursors[1:] == [(ORG, "doc-001"), (ORG, "doc-003")]
+    for number in range(5):                       # and the dead bindings are gone
+        assert store.ledger_get(ORG, f"doc-00{number}").kreuzakt_id is None
 
 
 # --- the sweep and the operator's view (Y10) --------------------------------------

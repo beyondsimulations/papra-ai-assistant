@@ -1140,6 +1140,64 @@ def test_delivered_refs_limit_is_bounded_and_never_zero(store):
     assert len(store.ledger_delivered_refs(generation=1, limit=10 ** 6)) == 3
 
 
+# -- org_refs: the delete pass's walk over one bucket --------------------------------
+
+def test_org_refs_pages_by_keyset_and_hides_none_of_the_states(store):
+    """Every row of one bucket, in an order the walk can resume from — including the hidden ones.
+
+    `ledger_org_refs` is the only ledger read that filters on nothing but the bucket, and that
+    is why the delete pass uses it: `ledger_resolve` hides soft-deleted and stale rows, and the
+    rows a restore has to be discovered in are exactly those. So the seed here is deliberately
+    made of the populations the other walks drop — a soft-deleted reference, a reference that was
+    never bound to an id at all, and a generation bump that leaves every row bound under an epoch
+    that no longer means what it said — plus a neighbouring bucket this walk must never enter.
+
+    The cursor is the load-bearing half. Its caller compares one bucket against a Papra listing
+    it walked page by page and then infers from absence, so a cursor that stopped advancing would
+    re-offer the first page forever and one that overshot would drop the very references whose
+    index entries the pass is deciding whether to destroy. The bounded walk below is the
+    difference between those two failures being a failing test and being a hung suite.
+    """
+    many_bound(store, count=3)                              # org-a: doc-000 .. doc-002
+    # bound to nothing, which is the third state this walk keeps and both
+    # `ledger_delivered_refs` and `ledger_resolve` drop
+    store.ledger_upsert_reference(papra_org_id="org-a", papra_document_id="doc-003",
+                                  file_hash=H, papra_original_name="doc-003.pdf")
+    store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-001")
+    many_bound(store, count=2, org="org-b")                 # the bucket next door
+    store.bump_generation()                                 # every row above is stale now
+    # Stale, and said out loud, so "this walk returned them all" cannot be read as "none of
+    # them were stale": the authorization boundary sees nothing here, the delete pass sees four.
+    assert store.ledger_resolve([7], generation=store.get_generation()) == []
+
+    first = store.ledger_org_refs(org_id="org-a", limit=2)
+    assert [ref.papra_document_id for ref in first] == ["doc-000", "doc-001"]
+
+    second = store.ledger_org_refs(org_id="org-a", limit=2,
+                                   after=(first[-1].papra_org_id,
+                                          first[-1].papra_document_id))
+    assert [ref.papra_document_id for ref in second] == ["doc-002", "doc-003"]
+    assert not ({r.papra_document_id for r in second}
+                & {r.papra_document_id for r in first}), "the cursor is not exclusive"
+
+    walked: list[LedgerRef] = []
+    after: tuple[str, str] | None = None
+    for _ in range(4):        # bounded: a cursor that stops advancing must fail, not hang
+        page = store.ledger_org_refs(org_id="org-a", after=after, limit=2)
+        if not page:
+            break
+        walked.extend(page)
+        after = (page[-1].papra_org_id, page[-1].papra_document_id)
+    else:
+        pytest.fail("the keyset walk never reached an empty page")
+
+    assert [(r.papra_org_id, r.papra_document_id) for r in walked] == [
+        ("org-a", f"doc-00{n}") for n in range(4)]
+    assert {r.papra_org_id for r in walked} == {"org-a"}, "the walk left its bucket"
+    assert [r.papra_document_id for r in walked if r.deleted_at is not None] == ["doc-001"], \
+        "the soft-deleted row is the population this walk exists to return"
+
+
 # -- stats --------------------------------------------------------------------
 
 def test_stats_keys_and_counts(store):

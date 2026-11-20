@@ -30,9 +30,11 @@ from pathlib import Path
 import pytest
 
 import papra_suite.store as store_module
+from papra_suite import indexing
 from papra_suite.indexing import (
     CONTENT_SHRINK_POLICY_SETTING,
     CONTENT_SHRINK_RATIO_SETTING,
+    SKIPPED_CURRENT,
     SKIPPED_SHRINK,
     DeliveryDisabled,
     GenerationSuperseded,
@@ -57,6 +59,8 @@ FIXTURES = Path(__file__).parent / "fixtures"
 KZ_TEXT = json.loads((FIXTURES / "kreuzakt_document.json").read_text())["content"]
 PAPRA_TEXT = "Papra wrote this after us — its own OCR pass over the same bytes"
 KZ_UPDATED_AT = "2026-11-17 20:02:42"
+#: A second bucket, sorts after `ORG` ("org_1") so a paged walk reaches it last.
+OTHER_ORG = "org_2"
 
 
 def sha(text: str) -> str:
@@ -439,8 +443,7 @@ async def test_a_materially_shorter_text_is_not_written_and_is_counted(store, fa
     correction waiting to be reviewed — it is the old text gone. The default is to refuse and count,
     because the failure this exists for (a degraded extraction, a page budget set too low, a
     renderer that produced half a page) looks exactly like a successful delivery: 200 from Papra,
-    ledger
-    receipt written, document still "indexed".
+    ledger receipt written, document still "indexed".
     """
     caplog.set_level(logging.WARNING, logger="papra_suite.indexing")
     shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT)
@@ -554,8 +557,7 @@ async def test_refusals_accumulate_and_the_last_one_is_findable(store, fake_kz, 
     The counter is cumulative and corpus-wide on purpose, and the last refusal carries the document
     and both lengths: this bridge refusing to write is not a fault of the reference's, so charging
     it to the row — the way refused PATCHes are charged — would retire references for our own
-    extractor
-    being worse, which is the misattribution this file already fixed once.
+    extractor being worse, which is the misattribution this file already fixed once.
     """
     shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT)
 
@@ -1070,6 +1072,77 @@ async def test_a_row_that_never_recorded_a_delivery_records_one_without_writing(
     assert store.ledger_get(ORG, DOC_ID).delivered_sha == sha(KZ_TEXT)
 
 
+async def test_the_borrowed_convergence_still_earns_a_receipt(store, fake_papra, fake_kz):
+    """Text that arrived from somewhere else is still converged, and the ledger has to say so.
+
+    This is the ordinary end of a handover rather than an edge case: Papra's own extraction and
+    the index agree byte for byte, so nothing is owed to the record, while `delivered_sha` and
+    `delivered_at` stay null because no write of ours ever happened — the text landed before the
+    ledger knew about it. `ledger_stats()["delivered"]` counts `delivered_at IS NOT NULL`, so a
+    corpus that converged this way keeps reporting itself as never delivered, and that column is
+    how an operator decides the gate may stay open.
+
+    It is pinned on `deliver_content` and not on the pass that walks it, because the writer is
+    the shared boundary both live callers reach with the same state: the index job's closing
+    write and the convergence pass. Replacing the enclosing condition with `if False` fails here
+    on both halves of the claim — the call answers `delivered` for text the record already held,
+    and Papra is PATCHed with it.
+    """
+    open_gate(store)
+    indexed(store, fake_kz)                     # bound; delivered_sha is NULL
+    fake_papra.document["content"] = KZ_TEXT    # Papra's own pass produced the index's text
+    ref = store.ledger_get(ORG, DOC_ID)
+
+    outcome = await deliver_content(fake_papra, store, ref, kz_doc(),
+                                    generation=store.get_generation())
+
+    assert outcome == SKIPPED_CURRENT           # nothing owed, so nothing written
+    after = store.ledger_get(ORG, DOC_ID)
+    assert after.delivered_sha == sha(KZ_TEXT)  # the equality is recorded as a receipt
+    assert after.delivered_at == KZ_UPDATED_AT  # the index's own stamp for that extraction
+    assert after.delivered_generation == store.get_generation()
+    assert fake_papra.patch_calls == 0          # the ledger caught up; the record was not touched
+    assert fake_papra.patched == []
+
+
+async def test_a_convergence_that_already_holds_its_receipt_writes_it_nowhere(
+        store, fake_papra, fake_kz, monkeypatch):
+    """The same equality with the receipt already present: this path writes nothing at all.
+
+    The guard above the receipt is the difference between a pass that observes a converged
+    archive and one that rewrites it. `ledger_record_delivery` stamps `delivered_at` from the
+    index document's own `updated_at`, so re-issuing it every pass would quietly redefine the
+    column from "when this text was delivered" to "when a pass last looked at it" — and the
+    six-hourly walk would spend one ledger write per document to repeat a fact that had not
+    changed. The store's own UPDATE is indistinguishable between a fresh receipt and a
+    restamped one, so the absence of the write is asserted on the method itself.
+    """
+    open_gate(store)
+    indexed(store, fake_kz, delivered_sha=sha(KZ_TEXT))   # the receipt is already there
+    fake_papra.document["content"] = KZ_TEXT
+    ref = store.ledger_get(ORG, DOC_ID)
+    # Wrapped after the seeding, or the fixture's own `ledger_record_delivery` would land in the
+    # list this test reads as "the pass wrote a receipt".
+    receipts: list[str] = []
+    real = store.ledger_record_delivery
+
+    def spy(**kwargs):
+        receipts.append(kwargs["delivered_sha"])
+        return real(**kwargs)
+
+    monkeypatch.setattr(store, "ledger_record_delivery", spy)
+
+    outcome = await deliver_content(fake_papra, store, ref, kz_doc(),
+                                    generation=store.get_generation())
+
+    assert outcome == SKIPPED_CURRENT
+    assert receipts == [], "the equality branch re-issued a receipt it had already written"
+    assert fake_papra.patch_calls == 0
+    # `seed_ref`'s stamp is later than the index's own, so a re-write would move the column
+    # backwards instead of being invisible: it still says when that delivery happened.
+    assert store.ledger_get(ORG, DOC_ID).delivered_at == "2026-11-17 20:03:00"
+
+
 async def test_a_shorter_re_extraction_is_a_refusal_the_convergence_pass_reports(
         store, fake_papra, fake_kz, caplog):
     """The gate and the handover collide, and the collision is the point of the gate.
@@ -1078,9 +1151,8 @@ async def test_a_shorter_re_extraction_is_a_refusal_the_convergence_pass_reports
     renderer that gave up on page three — is what the convergence pass would faithfully write into
     Papra, destroying the longer text that was there. Under the default policy it is refused,
     counted once in the corpus counter, and charged to neither the repair budget nor the reference.
-    This is
-    the behaviour an operator trades away with `PAPRA_CONTENT_SHRINK_POLICY=allow`, so it is pinned
-    here rather than discovered during a handover.
+    This is the behaviour an operator trades away with `PAPRA_CONTENT_SHRINK_POLICY=allow`, so it is
+    pinned here rather than discovered during a handover.
     """
     caplog.set_level(logging.WARNING, logger="papra_suite.indexing")
     shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT)
@@ -1330,6 +1402,48 @@ async def test_the_walk_pages_the_ledger_and_sees_every_reference_once(store, fa
     assert fake_papra.patch_calls == total
     assert cursors[0] is None and len(cursors) == 2
     assert cursors[1] == (ORG, "doc-099")
+
+
+async def test_the_verification_walk_asks_the_index_about_every_row_it_pages_past(
+        store, fake_papra, fake_kz, monkeypatch):
+    """Six references, two to a ledger page: the walk comes back for rows three to six.
+
+    The paging test above reaches a second page the expensive way — a hundred and fifty
+    references against the production page size of a hundred — and it binds every one of them to
+    the same Kreuzakt id, so what it proves is that no reference is repaired twice. What nothing
+    pinned is the other half: rows that are individually distinguishable on both sides of the
+    comparison, and a keyset that has to cross a bucket boundary on the way. So the page size
+    moves here, the way `small_pages` moves the listing's in the deletion module — it is a
+    constant of the pass — and six rows say what a hundred and fifty said about one.
+
+    The index answers 404 for all six, so no write is in play and "which ids was the walk asked
+    about" is the observable. `VerifyResult` cannot carry that claim on its own: it counts the
+    references it reached, so a walk that stopped after the first page reports a tidy two scanned
+    and two lookup errors out of a bucket of six. The other half of the assertion is the bucket
+    boundary — `ledger_delivered_refs` filters on the generation and on `deleted_at` and never on
+    the bucket, so the sixth reference, which sits in another one, is row six of the ordering
+    rather than invisible.
+    """
+    open_gate(store)
+    monkeypatch.setattr(indexing, "VERIFY_PAGE_SIZE", 2)
+    for position in range(5):
+        document_id = f"doc-00{position}"
+        seed_ref(store, document_id=document_id, kreuzakt_id=11 + position,
+                 delivered_sha=sha(KZ_TEXT))
+        add_papra_document(fake_papra, document_id)
+    seed_ref(store, org=OTHER_ORG, document_id="doc-000", kreuzakt_id=16,
+             delivered_sha=sha(KZ_TEXT))
+    add_papra_document(fake_papra, "doc-000", org=OTHER_ORG)
+    fake_kz.missing_document_ids.update(range(11, 17))   # the index holds none of them
+
+    result = await verify_once(store, fake_papra, fake_kz)
+
+    asked = {int(route.rsplit("/", 1)[1]) for method, route in fake_kz.calls
+             if method == "GET" and route.startswith("/api/documents/")}
+    assert asked == {11, 12, 13, 14, 15, 16}, "the walk never came back for the next page"
+    assert result.scanned == 6              # row six is the other bucket's, and it was read
+    assert result.lookup_errors == 6        # an index that will not answer is not a divergence
+    assert fake_papra.patch_calls == 0
 
 
 # --- the notes cap, shipped here because Task 8 writes the field ------------------
