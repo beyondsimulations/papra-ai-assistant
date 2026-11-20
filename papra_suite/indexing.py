@@ -2659,10 +2659,13 @@ def _walk_org_refs(store: Store, org_id: str) -> list[LedgerRef]:
     neighbour — the failure the other walks in `store` use a keyset for, and the reason the
     pass that infers from absence must not be the one that walks with an offset.
 
-    The `seen` guard is not paranoia about the store: it is protection against a caller whose
-    `after` tuple repeats a row, which with an offset-free keyset would loop forever on a
-    bucket large enough to page. A candidate appearing twice costs one wasted detail read, so
-    duplicates are dropped here rather than treated as a reason to abort.
+    The `seen` guard collapses a row offered twice, which is ordinary: pages shift under a live
+    table, and a duplicate candidate costs one wasted detail read. It is not a termination guard,
+    and this walk must not be read as having one. The loop ends on an empty page or a short one, so
+    an `after` that keeps returning the same full page keeps looping until `pytest-timeout` or a
+    watchdog ends it. That is the cheaper failure: this is the pass that infers deletion from
+    absence, and a page limit that stopped early would silently shrink the population whose absence
+    is being judged. A stuck walk is loud, a short one is not.
     """
     refs: list[LedgerRef] = []
     seen: set[tuple[str, str]] = set()

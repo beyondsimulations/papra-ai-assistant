@@ -1127,10 +1127,15 @@ async def test_the_candidate_walk_pages_the_ledger_and_not_only_the_listing(stor
     of five, mark the two it had seen, and leave the bucket looking reconciled — an inference from
     absence built on half a read.
 
-    The spy is what turns the passing count into a statement about the cursor. Five rows under a
-    cap of twenty says the pass saw five; the cursors it handed the store say it saw them by
-    asking for the page after the last key it held, which is the behaviour a later change to the
-    page size or the limit could quietly make this test stop exercising while it stayed green.
+    The spy is what turns the passing count into a statement about the cursor, and it is
+    load-bearing rather than decorative. Five rows under `MAX_DELETIONS_PER_PASS = 20` is inside one
+    page, so a walk that stopped after page 1 would still mark all five and pass every count
+    assertion here — and that is exactly how the suite behaved before this test existed: disabling
+    the cursor in `ledger_org_refs` left this test green until the bounded loop in the store's own
+    keyset test failed and a second, unbounded walk hit `pytest-timeout`. The cursors handed to the
+    store are the observable that says the walk asked for the page after the last key it held, which
+    is the behaviour a later change to the page size or the cap could otherwise make this test stop
+    exercising while it stayed green.
     """
     monkeypatch.setattr(indexing, "VERIFY_PAGE_SIZE", 2)
     ids = seed_deleted_in_papra(store, papra, count=5)
