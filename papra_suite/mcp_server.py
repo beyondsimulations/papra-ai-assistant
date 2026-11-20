@@ -114,17 +114,17 @@ MCP_ENABLED_SETTING = "mcp_server_enabled"
 #: different statements and only the second one is a decision.
 MCP_NONLOOPBACK_SETTING = "mcp_bind_nonloopback"
 
-# : The scope every token carries. Scoping *buckets* is the store's business; this only exists
-# because
-#: the SDK's `AccessToken` requires a non-empty scope list, and a required scope nobody checks would
-#: be a lie in the token.
+#: The scope every token carries. Scoping *buckets* is the store's business; this only exists
+#: because the SDK's `AccessToken` requires a non-empty scope list, and a required scope nobody
+#: checks would be a lie in the token.
+
 SCOPE_READ = "papra:read"
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
-# : An upstream's message, bounded before it reaches a client or a log line. The spec's error model
-# is
-#: "stable, sanitised codes"; a Kreuzakt body is neither, and it is not ours to relay.
+#: An upstream's message, bounded before it reaches a client or a log line. The spec's error model
+#: is "stable, sanitised codes"; a Kreuzakt body is neither, and it is not ours to relay.
+
 UPSTREAM_MESSAGE_LIMIT = 180
 
 #: The one path the MCP endpoint is served on. `streamable_http_app()` mounts it, and the name
