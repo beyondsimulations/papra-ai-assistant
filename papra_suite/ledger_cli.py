@@ -530,6 +530,9 @@ def _status(store: Store) -> int:
              if stats["delivery_blocked"] else ""))
     print(f"repairs (24h): {stats['repairs_24h']}")
     print(f"cleanup pending: {stats['cleanup_pending']}")
+    # A voided intent is terminal, so it never appears as pending again: without this line a corpus
+    # whose deletes were cancelled reads exactly like a corpus with no debt at all.
+    print(f"cleanup skipped: {stats['cleanup_skipped']}")
     print(f"cleanup failed: {stats['cleanup_failed']}"
           + ("  (--cleanup settles these)" if stats["cleanup_failed"] else ""))
     print("protected: " + ", ".join(f"{stats[f'protected_{field}']} {field}"

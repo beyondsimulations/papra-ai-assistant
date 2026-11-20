@@ -527,6 +527,94 @@ async def test_a_restore_during_the_outage_stops_the_queued_delete_from_firing(s
     assert store.ledger_get(ORG, DOC_ID).cleanup_state == "skipped"
 
 
+async def test_a_rebuild_while_we_are_asking_papra_stops_the_queued_delete(store, papra, index,
+                                                                           monkeypatch):
+    """The generation veto has to read the generation *after* the last await, not at pass start.
+
+    The intent is justified against one index and executed against another if a rebuild lands in
+    between, and `run_cleanup` contains a whole `await _ask_papra(...)` for exactly that reason.
+    With the generation cached at the top of the pass, both the veto and the reference-count resolve
+    described an index that had already been destroyed, the resolve came back empty because the
+    rebuild had unbound everything, and the delete fired against an integer that the restored index
+    may have reassigned to other bytes.
+
+    Reproduced before the fix: `attempted=1, deleted=1`, `delete_document(7)` sent, while the store
+    had already moved to generation 2.
+    """
+    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    await indexing.reconcile_deletions(store, papra, index)
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "pending"
+
+    ask = papra.get_document
+
+    async def get_then_rebuild(org_id, document_id):
+        result = await ask(org_id, document_id)
+        store.bump_generation()          # `papra-suite ledger --reindex-all` lands in this await
+        return result
+
+    monkeypatch.setattr(papra, "get_document", get_then_rebuild)
+
+    cleanup = await indexing.run_cleanup(store, papra, index, now=due(store))
+
+    assert index.deleted == [], "an id justified against a destroyed index destroyed live content"
+    assert cleanup.deleted == 0
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "skipped"
+
+
+async def test_a_rebuild_between_marking_and_queueing_carries_the_generation_the_id_came_from(
+        store, papra, index, monkeypatch):
+    """The queued intent must be one coherent pair: an id and the generation that produced it.
+
+    Before the fix the pair came from two different reads. `ledger_mark_deleted` counted the
+    references and handed back the id under the generation it read **inside its own transaction**,
+    while the stamp came from the generation `reconcile_deletions` had read at the start of the
+    pass. A rebuild plus a rebind landing between those two reads queued `id from generation 2,
+    stamped generation 1` while the live index was 2, so `run_cleanup`'s veto refused it forever:
+    `skipped` is terminal, and it is counted in neither `cleanup_pending` nor `cleanup_failed`. The
+    sibling `ledger_unbind`, scoped to the dead generation, cleared nothing either, so the row
+        stayed deleted *and* bound. Net effect: the text of a document the user deleted stayed
+        searchable, and no counter showed it.
+    """
+    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    papra_mark_deleted = papra.documents[(ORG, DOC_ID)]
+    assert papra_mark_deleted["isDeleted"] is True
+
+    ask = papra.get_document
+    rebuilt = False
+
+    async def get_then_rebuild(org_id, document_id):
+        nonlocal rebuilt
+        result = await ask(org_id, document_id)
+        if not rebuilt:
+            rebuilt = True
+            store.bump_generation()
+            store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID,
+                                         kreuzakt_id=9, generation=store.get_generation())
+        return result
+
+    monkeypatch.setattr(papra, "get_document", get_then_rebuild)
+
+    await indexing.reconcile_deletions(store, papra, index)
+
+    ref = store.ledger_get(ORG, DOC_ID)
+    assert ref.cleanup_state == "pending"
+    assert ref.cleanup_kreuzakt_id == 9, "the intent did not carry the id the live index resolved"
+    # Checked before `run_cleanup` runs, because the cleanup pass unbinds the row itself on the way
+    # through and would hide a marking pass that cleared nothing. An unbind scoped to an epoch that
+    # no longer exists leaves the row deleted *and* bound: it still resolves, so search keeps
+    # promising a document and the row looks finished to every eligibility rule that would fix it.
+    assert ref.kreuzakt_id is None, "the sibling unbind was scoped to a generation that is gone"
+    assert ref.cleanup_generation == store.get_generation(), (
+        "the id came from the live index but was stamped with a superseded generation, which the "
+        "execution pass must then refuse — so the delete never runs")
+
+    # The pair agrees, so the delete is executable and the row stops claiming a binding.
+    cleanup = await indexing.run_cleanup(store, papra, index, now=due(store))
+    assert cleanup.deleted == 1, "an owed delete was filed away instead of performed"
+    assert index.deleted == [9]
+    assert store.ledger_get(ORG, DOC_ID).kreuzakt_id is None
+
+
 async def test_a_queued_delete_waits_when_papra_will_not_answer_about_the_document(store, papra,
                                                                                   index):
     """The re-ask fails closed, and a non-answer is not an attempt.

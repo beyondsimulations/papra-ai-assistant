@@ -472,6 +472,7 @@ class BucketStatus(BaseModel):
     extraction_empty: int
     cleanup_pending: int
     cleanup_failed: int
+    cleanup_skipped: int
     set_aside: bool
 
 
@@ -566,6 +567,7 @@ def _bucket_status(store: Store, org_id: str, quarantined: frozenset[str]) -> Bu
         delivery_blocked=stats["delivery_blocked"],
         extraction_empty=stats["extraction_empty"],
         cleanup_pending=stats["cleanup_pending"],
+        cleanup_skipped=stats["cleanup_skipped"],
         cleanup_failed=stats["cleanup_failed"],
         set_aside=org_id in quarantined,
     )

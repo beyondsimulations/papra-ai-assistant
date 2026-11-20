@@ -186,9 +186,11 @@ def test_set_kreuzakt_id_refuses_a_stale_stamp_with_a_fresh_fence(store):
 
 def test_delete_is_reference_counted(store):
     store = two_refs(store)
-    assert store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-1") == (7, 1)
+    assert store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-1") \
+        == (7, 1, store.get_generation())
     assert [r.papra_document_id for r in store.ledger_resolve([7], generation=1)] == ["doc-2"]
-    assert store.ledger_mark_deleted(papra_org_id="org-b", papra_document_id="doc-2") == (7, 0)
+    assert store.ledger_mark_deleted(papra_org_id="org-b", papra_document_id="doc-2") \
+        == (7, 0, store.get_generation())
     assert store.ledger_resolve([7], generation=1) == []
 
 
@@ -206,7 +208,10 @@ def test_delete_counts_only_active_rows_of_the_current_generation(store):
     store.bump_generation()
     store.ledger_set_kreuzakt_id(papra_org_id="org-a", papra_document_id="doc-1",
                                  kreuzakt_id=7, generation=store.get_generation())
-    assert store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-1") == (7, 0)
+    # The third element is the point of the rebuild in this fixture: the count and the id came
+    # from generation 2, so the caller has to be told generation 2. Stamping the queued intent
+    # with anything else is what makes the cleanup veto refuse a delete that is owed.
+    assert store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-1") == (7, 0, 2)
 
 
 def test_delete_of_a_stale_binding_authorises_nothing(store):
@@ -224,28 +229,31 @@ def test_delete_of_a_stale_binding_authorises_nothing(store):
     """
     store = two_refs(store)
     current = store.bump_generation()
-    assert store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-1") == (-1, -1)
+    # `(-1, -1, current)`: no id and no permission, and the generation is still named, because a
+    # caller that queues nothing must not be tempted to stamp anything with a guess either.
+    assert store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-1") \
+        == (-1, -1, current)
     ref = store.ledger_get("org-a", "doc-1")
     assert ref.deleted_at is not None                       # still a soft delete
     assert (ref.kreuzakt_id, ref.delivered_generation) == (7, current - 1)   # still stale
 
 
 def test_delete_without_a_kreuzakt_id_reports_minus_one(store):
-    """(-1, -1) means "nothing upstream to delete", distinct from (7, 0)."""
+    """`(-1, -1, g)` means "nothing upstream to delete", distinct from `(7, 0, g)`."""
     store.ledger_upsert_reference(papra_org_id="org-a", papra_document_id="doc-1",
                                   file_hash=H, papra_original_name="doc-1.pdf")
     assert store.ledger_mark_deleted(papra_org_id="org-a",
-                                     papra_document_id="doc-1") == (-1, -1)
+                                     papra_document_id="doc-1") == (-1, -1, 1)
     assert store.ledger_get("org-a", "doc-1").deleted_at is not None   # still marked
     assert store.ledger_mark_deleted(papra_org_id="org-a",
-                                     papra_document_id="missing") == (-1, -1)
+                                     papra_document_id="missing") == (-1, -1, 1)
 
 
 def test_delete_is_idempotent_and_does_not_double_count(store):
     store = two_refs(store)
-    assert store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-1") == (7, 1)
+    assert store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-1") == (7, 1, 1)
     again = store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-1")
-    assert again == (7, 1)             # the same answer, not (7, 0) twice
+    assert again == (7, 1, 1)          # the same answer, not (7, 0) twice
 
 
 def test_mark_deleted_holds_the_write_lock_while_it_counts(store, tmp_path, monkeypatch):
@@ -281,7 +289,7 @@ def test_mark_deleted_holds_the_write_lock_while_it_counts(store, tmp_path, monk
     monkeypatch.setattr(Store, "_read_generation", spy)
     try:
         assert store.ledger_mark_deleted(papra_org_id="org-a",
-                                         papra_document_id="doc-1") == (7, 1)
+                                         papra_document_id="doc-1") == (7, 1, 1)
         assert observed == ["refused"]
     finally:
         other.close()
@@ -1155,7 +1163,7 @@ def test_stats_keys_and_counts(store):
     assert set(stats) == {"references", "indexed_current", "delivered", "extraction_empty",
                           "protected_name", "protected_date", "protected_notes",
                           "repairs_24h", "cleanup_pending", "cleanup_failed",
-                          "delivery_blocked", "stale", "unledgered"}
+                          "cleanup_skipped", "delivery_blocked", "stale", "unledgered"}
     # A repaired, delivered, cleanup-owing row is none of the things `delivery_blocked`
     # counts: that key counts references whose writes Papra has refused five times running.
     assert stats["delivery_blocked"] == 0
@@ -1172,6 +1180,42 @@ def test_stats_keys_and_counts(store):
     assert stats["repairs_24h"] == 1
     assert stats["cleanup_pending"] == 1
     assert stats["cleanup_failed"] == 0        # queued, but still being retried
+
+
+def test_a_voided_cleanup_intent_is_counted_rather_than_lost(store):
+    """`skipped` is terminal, so it has to carry a number of its own.
+
+    A cancelled upstream delete is not a postponed one: nothing re-arms the row, and the due-queue
+    hides it, so no retry will ever look at it again. That makes it the one cleanup state where the
+    text of a deleted document can stay searchable indefinitely while both `cleanup_pending` and
+    `cleanup_failed` read zero — precisely the silence that let a mistamped generation hide. So the
+    three cleanup counters are a partition of the intents, and this test is the partition's proof.
+    """
+    generation = store.get_generation()
+    for document_id in ("doc-pending", "doc-failed", "doc-voided"):
+        store.ledger_upsert_reference(papra_org_id="org-a", papra_document_id=document_id,
+                                      file_hash=H, papra_original_name=f"{document_id}.pdf")
+        store.ledger_queue_cleanup(papra_org_id="org-a", papra_document_id=document_id,
+                                   due_at="2026-11-17T00:00:00+00:00", kreuzakt_id=7,
+                                   generation=generation)
+    for _ in range(store_module.CLEANUP_MAX_ATTEMPTS):
+        store.ledger_cleanup_result(papra_org_id="org-a", papra_document_id="doc-failed",
+                                    ok=False, reason="kreuzakt 503")
+    store.ledger_skip_cleanup(papra_org_id="org-a", papra_document_id="doc-voided",
+                              reason="generation moved under the queued id")
+
+    stats = store.ledger_stats()
+    # `cleanup_pending` is the whole debt including the given-up subset, by design: a counter that
+    # watched only `pending` would fall to zero exactly when automatic retry stops.
+    assert (stats["cleanup_pending"], stats["cleanup_failed"],
+            stats["cleanup_skipped"]) == (2, 1, 1)
+    # The claim is about populations, not integers: the voided row is in neither one you can act on
+    # — it is not due, and it is not on the list `papra-suite ledger --cleanup` settles — so the new
+    # counter is the only place in `check` where this document is visible at all.
+    due = [r.papra_document_id
+           for r in store.ledger_cleanup_due(now="2099-01-01T00:00:00+00:00")]
+    assert due == ["doc-pending"]
+    assert [r.papra_document_id for r in store.ledger_cleanup_failed()] == ["doc-failed"]
 
 
 def test_stats_scopes_to_the_requested_buckets(store):

@@ -226,7 +226,7 @@ def test_check_prints_the_index_counts(monkeypatch, tmp_path, capsys):
     assert ("index: 3 refs, 2 current, 1 stale, 0 unledgered, 1 delivered, 1 extraction-empty, "
             "0 delivery-blocked, "
             "protected_name=2 protected_date=1 protected_notes=1, "
-            "2 repairs(24h), 2 cleanup-pending (failed 1)") in out
+            "2 repairs(24h), 2 cleanup-pending (failed 1, skipped 0)") in out
 
 
 def test_check_counts_an_empty_corpus_without_hiding_it(monkeypatch, tmp_path, capsys):
@@ -241,7 +241,8 @@ def test_check_counts_an_empty_corpus_without_hiding_it(monkeypatch, tmp_path, c
     assert ("index: 0 refs, 0 current, 0 stale, 0 unledgered, 0 delivered, 0 extraction-empty, "
             "0 delivery-blocked, "
             "protected_name=0 protected_date=0 protected_notes=0, "
-            "0 repairs(24h), 0 cleanup-pending (failed 0)") in capsys.readouterr().out
+            "0 repairs(24h), 0 cleanup-pending (failed 0, skipped 0)"
+            in capsys.readouterr().out)
 
 
 def test_check_reports_an_unreadable_index_instead_of_a_traceback(monkeypatch, tmp_path,

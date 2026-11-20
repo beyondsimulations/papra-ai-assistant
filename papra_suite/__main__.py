@@ -315,7 +315,8 @@ def _index_line(index, index_unavailable) -> str:
             f"protected_date={stats['protected_date']} "
             f"protected_notes={stats['protected_notes']}, "
             f"{stats['repairs_24h']} repairs(24h), {stats['cleanup_pending']} "
-            f"cleanup-pending (failed {stats['cleanup_failed']})")
+            f"cleanup-pending (failed {stats['cleanup_failed']}, "
+            f"skipped {stats['cleanup_skipped']})")
 
 
 def _deletion_pass_line(deletion: dict) -> str:

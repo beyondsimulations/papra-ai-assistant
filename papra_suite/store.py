@@ -119,6 +119,7 @@ LEDGER_STAT_KEYS = (("references", "n_references"), ("indexed_current", "indexed
                     ("repairs_24h", "repairs_24h"),
                     ("cleanup_pending", "cleanup_pending"),
                     ("cleanup_failed", "cleanup_failed"),
+                    ("cleanup_skipped", "cleanup_skipped"),
                     ("delivery_blocked", "delivery_blocked"),
                     ("stale", "stale"), ("unledgered", "unledgered"))
 
@@ -1942,8 +1943,16 @@ and a listing helper that returned both would be the thing that leaks a token in
 
     def ledger_mark_deleted(
         self, *, papra_org_id: str, papra_document_id: str,
-    ) -> tuple[int | None, int]:
-        """Soft-delete one reference; return `(kreuzakt_id, remaining_active_same_generation)`.
+    ) -> tuple[int, int, int]:
+        """Soft-delete one reference; return `(kreuzakt_id, remaining, generation)`.
+
+        The generation is the epoch this transaction counted against, and it travels with the id
+        on purpose: an id means nothing outside the index it came from, so a caller that queues a
+        delete must stamp the pair it was handed rather than a generation it read earlier, in
+        another transaction, somewhere else. When those two reads disagree the cleanup pass sees
+        `id from generation 2, stamped generation 1` and must refuse it — permanently, in a state
+        that appears in neither `cleanup_pending` nor `cleanup_failed` — which is how a deleted
+        document keeps staying searchable while every counter reads clean.
 
         `(-1, -1)` means the row has no Kreuzakt id (or does not exist), i.e.
         there is nothing upstream to delete — a different answer from `(7, 0)`,
@@ -1997,7 +2006,7 @@ and a listing helper that returned both would be the thing that leaks a token in
                 )
                 if row is None or row["kreuzakt_id"] is None:
                     self._conn.commit()
-                    return (-1, -1)
+                    return (-1, -1, generation)
                 if row["delivered_generation"] != generation:
                     # The binding is from an index that no longer exists. `remaining`
                     # would be a truthful 0 and `(id, 0)` reads as permission, and the
@@ -2007,7 +2016,7 @@ and a listing helper that returned both would be the thing that leaks a token in
                     # because the backfill has not rebound anything yet. So: no id,
                     # no permission. The re-index will rebind and re-derive it.
                     self._conn.commit()
-                    return (-1, -1)
+                    return (-1, -1, generation)
                 remaining = self._conn.execute(
                     "SELECT COUNT(*) AS n FROM index_ledger WHERE kreuzakt_id = ?"
                     " AND deleted_at IS NULL AND delivered_generation = ?",
@@ -2020,7 +2029,7 @@ and a listing helper that returned both would be the thing that leaks a token in
                 # left to delete" and lose the reference without queueing anything.
                 self._conn.rollback()
                 raise
-        return (row["kreuzakt_id"], remaining)
+        return (row["kreuzakt_id"], remaining, generation)
 
     def ledger_unbind(
         self, *, expected_kreuzakt_id: int, generation: int, reason: str,
@@ -2458,8 +2467,16 @@ and a listing helper that returned both would be the thing that leaks a token in
           row with the Kreuzakt id and generation it was queued under, so a delete
           whose index no longer exists is reported rather than re-armed, and drives
           one pass there and then. `cleanup_pending - cleanup_failed` are still
-          being retried. Rows `skipped` by the cleanup pass are in neither: nothing
-          is owed on them.
+          being retried.
+        * `cleanup_skipped` — intents the cleanup pass voided instead of performing: the index
+          generation moved under the queued id while the pass was running, or a live reference
+          resolved again after the intent was queued. In neither of the two counters above, because
+          the debt was cancelled rather than postponed — usually right, since a destroyed index has
+          nothing left to delete and a restored document must not be deleted. But this is the one
+          state where a delete ends up never performed at all, and `skipped` is terminal: nothing
+          re-arms it and no retry will look at it again. So it is counted rather than left in the
+          log, and a nonzero value beside content that is still searchable is the signal to go read
+          the reasons in the ledger.
         * `delivery_blocked` — references the convergence pass has stopped writing to,
           because Papra refused `DELIVERY_MAX_FAILURES` content writes in a row. It counts
           references, not refusals: one refusal is an ordinary bad hour and belongs in the
@@ -2501,6 +2518,7 @@ and a listing helper that returned both would be the thing that leaks a token in
             " SUM(CASE WHEN cleanup_state IN ('pending', 'failed')"
             " THEN 1 ELSE 0 END) AS cleanup_pending,"
             " SUM(CASE WHEN cleanup_state = 'failed' THEN 1 ELSE 0 END) AS cleanup_failed,"
+            " SUM(CASE WHEN cleanup_state = 'skipped' THEN 1 ELSE 0 END) AS cleanup_skipped,"
             " SUM(CASE WHEN delivery_failures >= ? THEN 1 ELSE 0 END) AS delivery_blocked,"
             # The same predicate `ledger_needs_index` applies, so the number an operator
             # compares against `references` answers "how much of my corpus is not in this

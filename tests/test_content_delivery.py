@@ -32,6 +32,7 @@ import pytest
 import papra_suite.store as store_module
 from papra_suite.indexing import (
     DeliveryDisabled,
+    GenerationSuperseded,
     IndexFailed,
     deliver_content,
     run_index_job,
@@ -380,6 +381,77 @@ async def test_the_extraction_empty_counter_moves(store, fake_papra):
 
 
 # --- a refused write, and a walk that survives one -------------------------------
+
+async def test_a_rebuild_between_the_read_and_the_patch_is_not_written_into_the_record(
+        store, fake_papra, monkeypatch):
+    """The epoch is read again immediately before the write, for the same reason as the flag.
+
+    Kreuzakt ids are small integers in an index that gets rebuilt, so text read a moment ago can
+    have come from an index that no longer exists — where that same integer may now hold different
+    bytes. The receipt write below the PATCH was always generation-fenced and the PATCH never was,
+    which is the worse of the two orders: Papra ends up holding our text under Papra's own
+    extraction flag with no ledger row claiming the delivery, and the next verification pass cannot
+    tell that apart from a second writer.
+
+    Refusing costs one pass. The next one reads the text out of the index that actually exists.
+    """
+    open_gate(store)
+    indexed(store, fake_kz)
+    fake_papra.document["content"] = PAPRA_TEXT      # differs from the index, so a write is due
+    ref = store.ledger_get(ORG, DOC_ID)
+    generation = store.get_generation()
+
+    ask = fake_papra.get_document
+
+    async def get_then_rebuild(org_id, document_id):
+        result = await ask(org_id, document_id)
+        store.bump_generation()                      # `ledger --reindex-all` lands in this await
+        return result
+
+    monkeypatch.setattr(fake_papra, "get_document", get_then_rebuild)
+
+    with pytest.raises(GenerationSuperseded):
+        await deliver_content(fake_papra, store, ref, kz_doc(), generation=generation)
+
+    assert fake_papra.patched == [], "text from a destroyed index was written into the record"
+    assert fake_papra.document["content"] == PAPRA_TEXT
+    assert store.ledger_get(ORG, DOC_ID).delivered_sha is None
+
+
+async def test_a_rebuild_mid_pass_repairs_nothing_and_invents_no_second_writer(
+        store, fake_papra, fake_kz, caplog, monkeypatch):
+    """A rebuild landing during a repair pass is neither a repair nor a suspicious writer.
+
+    The pass counted the divergence before it wrote, so the honest outcome is "one document
+    disagreed, nothing was written, no repair unit spent". What the branch exists to prevent is the
+    shared `IndexFailed` handler: it logged a rebuild as *the document was deleted behind the pass*
+    and, because suppression is judged from repair counts, an operator reading the pass saw either a
+    trash can or a second writer, neither of which was there.
+    """
+    open_gate(store)
+    caplog.set_level(logging.INFO, logger="papra_suite.indexing")
+    indexed(store, fake_kz)
+    fake_papra.document["content"] = PAPRA_TEXT
+
+    ask = fake_papra.get_document
+
+    async def get_then_rebuild(org_id, document_id):
+        result = await ask(org_id, document_id)
+        store.bump_generation()
+        return result
+
+    monkeypatch.setattr(fake_papra, "get_document", get_then_rebuild)
+
+    result = await verify_once(store, fake_papra, fake_kz)
+
+    assert (result.diverged, result.repaired, result.suppressed) == (1, 0, 0)
+    assert fake_papra.patched == [], "a repair was written from an index that had been destroyed"
+    assert store.ledger_get(ORG, DOC_ID).repair_count == 0, (
+        "a write that never happened spent the repair budget")
+    assert "superseded by" in caplog.text
+    assert "was deleted behind the pass" not in caplog.text
+    assert "diverged more than twice in 24h" not in caplog.text
+
 
 async def test_a_refused_write_does_not_spend_the_repair_budget(store, fake_kz, caplog):
     """The document Papra will not take is not a document we keep losing to.

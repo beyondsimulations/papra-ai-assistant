@@ -287,6 +287,17 @@ class IndexTimeout(Exception):
     """
 
 
+class GenerationSuperseded(IndexFailed):
+    """The index epoch this write was prepared under has been destroyed; retry against the new one.
+
+    It is an `IndexFailed` because every caller already treats that as "this job did not deliver",
+    and it is *not* permanent because the next attempt, reading the generation that is current now,
+    is expected to succeed. It is its own class because the alternative — reusing the deleted-in-
+    Papra refusal — makes the verification log say a document was trashed when in fact a rebuild
+    landed, which sends an operator looking in the wrong system.
+    """
+
+
 class DeliveryDisabled(Exception):
     """A delivery gate is shut, so this write is refused.
 
@@ -493,6 +504,20 @@ async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocumen
                                          delivered_at=kz_doc.updated_at or "",
                                          delivered_sha=sha, generation=generation)
         return SKIPPED_CURRENT
+
+    # The epoch is read again here, immediately before the only write in this function. Everything
+    # above — the caller's Kreuzakt lookup, the Papra read two lines up — happened at an earlier
+    # instant, and Kreuzakt document ids are small integers recycled by each rebuild, so a rebuild
+    # that landed mid-call means `kz_doc` is text from an index that no longer exists and may now
+    # name other bytes. The receipt write below is fenced by generation and would be refused; that
+    # ordering is the dangerous one, because Papra would hold our text under Papra's own extraction
+    # flag with no ledger row saying we put it there — indistinguishable from a second writer.
+    live_generation = store.get_generation()
+    if live_generation != generation:
+        raise GenerationSuperseded(
+            f"index generation {generation} was superseded by {live_generation} before the write: "
+            f"not writing text read from a destroyed index into papra://{ref.papra_org_id}/"
+            f"{ref.papra_document_id}")
 
     try:
         await papra.update_content(ref.papra_org_id, ref.papra_document_id, kz_doc.content)
@@ -1059,6 +1084,15 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
             try:
                 outcome = await deliver_content(papra, store, ref, kz_doc,
                                                 generation=generation)
+            except GenerationSuperseded as error:
+                # A rebuild landed between this pass's read of the index and the write. Nothing
+                # was written and nothing diverged, so no repair unit is spent and the walk moves
+                # on: the next pass reads the generation that is current now. Named separately
+                # from the refusal below because "the index was rebuilt under us" and "the
+                # document was trashed" are different incidents with different next places to
+                # look.
+                logger.warning("not repairing papra=%s: %s", ref.papra_document_id, error)
+                continue
             except IndexFailed as error:
                 # The document reached the trash between this pass's read and the writer's
                 # own, and the writer refused it permanently. `diverged` already counted it,
@@ -1986,8 +2020,7 @@ def _readmit_index_job(store: Store, ref: LedgerRef, *, reason: str) -> None:
                  "ingested_via": reason})
 
 
-async def _apply_mark(store: Store, kz, ref: LedgerRef, *,
-                      generation: int) -> str:
+async def _apply_mark(store: Store, kz, ref: LedgerRef) -> str:
     """Mark one reference deleted, queue the upstream delete if nothing else needs it.
 
     Returns `queued` | `closed` | `shared` | `unbound` | `stale`, which is the same
@@ -2008,7 +2041,13 @@ async def _apply_mark(store: Store, kz, ref: LedgerRef, *,
     `run_cleanup` performs it, so a crash between the two leaves a debt the next process can
     see.
     """
-    kreuzakt_id, remaining = store.ledger_mark_deleted(
+    # The generation is whichever one the marking transaction counted against, taken from the
+    # same reply as the id. Deliberately not a generation this pass read at its start: a rebuild
+    # landing since then would leave an id from the live index stamped under an epoch that no
+    # longer exists, and the cleanup veto must refuse that forever — a delete owed and never
+    # performed, filed in a state that shows up in neither `cleanup_pending` nor
+    # `cleanup_failed`.
+    kreuzakt_id, remaining, marked_generation = store.ledger_mark_deleted(
         papra_org_id=ref.papra_org_id, papra_document_id=ref.papra_document_id)
     if ref.kreuzakt_id is None:
         # Never indexed, so nothing upstream was ever created for it. The mark is the whole
@@ -2038,7 +2077,7 @@ async def _apply_mark(store: Store, kz, ref: LedgerRef, *,
         store.ledger_queue_cleanup(papra_org_id=ref.papra_org_id,
                                    papra_document_id=ref.papra_document_id,
                                    due_at=_store_now(), kreuzakt_id=kreuzakt_id,
-                                   generation=generation)
+                                   generation=marked_generation)
         if gone is True:
             store.ledger_cleanup_result(papra_org_id=ref.papra_org_id,
                                         papra_document_id=ref.papra_document_id, ok=True)
@@ -2049,7 +2088,7 @@ async def _apply_mark(store: Store, kz, ref: LedgerRef, *,
     # bucket may still be live and still needs the binding, and clearing it would unfind a
     # document nobody deleted.
     store.ledger_unbind(
-        expected_kreuzakt_id=kreuzakt_id, generation=generation,
+        expected_kreuzakt_id=kreuzakt_id, generation=marked_generation,
         reason=f"papra deleted {ref.papra_org_id}/{ref.papra_document_id}",
         papra_org_id=ref.papra_org_id, papra_document_id=ref.papra_document_id)
     return outcome
@@ -2353,8 +2392,13 @@ async def reconcile_deletions(store: Store, papra, kz) -> DeletionResult:
 
     Nothing here destroys anything. `MAX_DELETIONS_PER_PASS` bounds how many references are
     marked per pass, and the upstream delete waits for `run_cleanup`.
+
+    This pass reads no index generation of its own, and that is deliberate: `ledger_mark_deleted`
+    answers with the id, the reference count and the generation it counted them in, from one
+    transaction, and that triple is what the queued intent is stamped with. A generation read
+    here would be a second opinion taken at a different time, which is how an id from the live
+    index came to be queued under an epoch the cleanup pass was obliged to refuse.
     """
-    generation = store.get_generation()
     moment = _store_now()
     window_start, counted, allowance = _marks_window(store, moment)
     # No pre-pass brake check. The brake gates the marking loop below, and nothing else: reading
@@ -2477,7 +2521,7 @@ async def reconcile_deletions(store: Store, papra, kz) -> DeletionResult:
                 "the queued deletes all go on — and the counter an operator clears is %s",
                 brake_held, len(marks), allowance, MARKS_ROLLING_SETTING)
             break
-        outcome = await _apply_mark(store, kz, ref, generation=generation)
+        outcome = await _apply_mark(store, kz, ref)
         counts["refs_marked"] += 1
         counted += 1
         store.set_setting(MARKS_ROLLING_SETTING, f"{window_start}|{counted}")
@@ -2625,6 +2669,21 @@ async def run_cleanup(store: Store, papra, kz, *, now: str | None = None) -> Cle
         # anyway — the delete itself is an await, and the re-resolve below is what pays for it —
         # and this pass is not going to widen it by putting a network read in between two ledger
         # statements. Costs one GET for the rows the count vetoes; those are the rare ones.
+        # The generation is read again here, after the Papra re-ask above and immediately before
+        # anything is destroyed. The equality test further up the loop is only a cheap pre-filter:
+        # it cannot see a rebuild that lands during that await. If the pass-start value were the
+        # last thing read, the resolve below would ask a destroyed index whether the id is still
+        # referenced, be told no, and then delete whatever the restored index has filed under
+        # that integer in the meantime.
+        current = store.get_generation()
+        if ref.cleanup_generation != current:
+            store.ledger_skip_cleanup(
+                **where,
+                reason=f"generation changed during this pass: queued under "
+                       f"{ref.cleanup_generation}, the index is now {current}, so the queued "
+                       f"id may name other content")
+            deferred += 1
+            continue
         live = store.ledger_resolve([kreuzakt_id], generation=current)
         if live:
             store.ledger_skip_cleanup(

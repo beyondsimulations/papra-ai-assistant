@@ -130,7 +130,8 @@ def test_the_json_index_counts_and_the_text_line_agree(monkeypatch, tmp_path, ca
     assert stats == {
         "references": 3, "indexed_current": 2, "stale": 1, "unledgered": 0, "delivered": 1,
         "extraction_empty": 1, "delivery_blocked": 0, "protected_name": 2, "protected_date": 1,
-        "protected_notes": 1, "repairs_24h": 2, "cleanup_pending": 2, "cleanup_failed": 1}
+        "protected_notes": 1, "repairs_24h": 2, "cleanup_pending": 2, "cleanup_failed": 1,
+        "cleanup_skipped": 0}
     assert (f"index: {stats['references']} refs, {stats['indexed_current']} current, "
             f"{stats['stale']} stale, {stats['unledgered']} unledgered, "
             f"{stats['delivered']} delivered, {stats['extraction_empty']} extraction-empty, "
@@ -139,7 +140,8 @@ def test_the_json_index_counts_and_the_text_line_agree(monkeypatch, tmp_path, ca
             f"protected_date={stats['protected_date']} "
             f"protected_notes={stats['protected_notes']}, "
             f"{stats['repairs_24h']} repairs(24h), {stats['cleanup_pending']} "
-            f"cleanup-pending (failed {stats['cleanup_failed']})") in text
+            f"cleanup-pending (failed {stats['cleanup_failed']}, "
+            f"skipped {stats['cleanup_skipped']})") in text
 
 
 def test_the_json_counts_agree_with_the_store_itself(monkeypatch, tmp_path, capsys):

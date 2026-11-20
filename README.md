@@ -127,7 +127,7 @@ papra-suite check --json | jq '{current: .index.indexed_current, empty: .index.e
  "index": {"references": 0, "indexed_current": 0, "stale": 0, "unledgered": 0, "delivered": 0,
            "extraction_empty": 0, "delivery_blocked": 0, "protected_name": 0,
            "protected_date": 0, "protected_notes": 0, "repairs_24h": 0, "cleanup_pending": 0,
-           "cleanup_failed": 0},
+           "cleanup_failed": 0, "cleanup_skipped": 0},
  "index_unavailable": null,
  "events": {"window_hours": 24, "by_kind": {}},
  "deletions": {"stamp": null, "set_aside": null, "set_aside_stale": false, "marks_counted": null,
@@ -917,7 +917,7 @@ questions an operator asks — "how far did this get" and "should I have restart
 one question. The lines are appended to what `check` already prints:
 
 ```
-index: 118 refs, 112 current, 96 delivered, 3 extraction-empty, protected_name=4 protected_date=61 protected_notes=2, 0 repairs(24h), 0 cleanup-pending (failed 0)
+index: 118 refs, 112 current, 6 stale, 0 unledgered, 96 delivered, 3 extraction-empty, 0 delivery-blocked, protected_name=4 protected_date=61 protected_notes=2, 0 repairs(24h), 0 cleanup-pending (failed 0, skipped 0)
 content writer: suite ocr worker (legacy)
 metadata writer: suite title worker (legacy)
 ```
@@ -956,6 +956,14 @@ metadata writer: suite title worker (legacy)
   the Kreuzakt id and generation it was originally queued under, refills its attempt
   allowance, and drives one cleanup pass there and then. It is documented under
   [Rebuilding the index](#rebuilding-the-index), next to the commands around it.
+- `skipped` inside that same parenthetical is the third cleanup outcome, and the only one that is
+  terminal by design: the cleanup pass decided the queued delete was not ours to perform, because
+  the index generation moved under it or a live reference resolved again. Usually correct — a
+  rebuilt index has nothing left to delete, and a restored document must not be deleted — but it is
+  also the one state where a delete ends up never performed, and no retry will ever revisit the row.
+  `pending` and `failed` both read zero next to a document that is gone from Papra and still in
+  search is the signal to read the reasons: `papra-suite ledger --status` prints the count, and the
+  rows carry their own explanation.
 - `protected_name/date/notes` count the fields this bridge has stopped writing because Papra
   holds a value it cannot attribute to itself — usually a rename or a note the user typed.
   Protection is permanent and carries no record of *why* it was set, so one legitimate rename
