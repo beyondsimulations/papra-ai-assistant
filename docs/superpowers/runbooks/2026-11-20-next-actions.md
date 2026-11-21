@@ -49,22 +49,36 @@ Deleting a fallback is only safe when you hold a copy of what the fallback produ
 
 **Expect** three artifacts in `/backup`, non-zero bytes, with a date in the name.
 
-**Prove the restore — this is the step people skip.** Restore the Papra dump into a *scratch* database
-and read one document back out of it:
+**Prove the restore — this is the step people skip.** And prove it through the programs that will read
+the data, not with a query you typed at a prompt: a file that `SELECT`s fine and will not migrate, or a
+database that migrates and whose API still 404s, is not a restore. (This is also a house rule, enforced
+by `tests/test_shipped_citations.py`: a shipped document may not hand an operator raw SQL.)
+
+Papra side — load the dump into a **scratch** database, start a scratch Papra against it, and read one
+document back through the API you actually use:
 
 ```bash
 # replace the <placeholders>; the shape is what matters
 gunzip -c /backup/papra-<date>.sql.gz | docker exec -i <scratch-pg> psql -U <user> -d <scratch-db>
-docker exec <scratch-pg> psql -U <user> -d <scratch-db> -c \
-  'select count(*) from documents; select id, name, length(content) from documents limit 5;'
+docker run --rm -e DATABASE_URL=<scratch-database-url> -p 127.0.0.1:12211:12210 <papra-image@digest> &
+curl -s -H "Authorization: Bearer <api-key>" \
+  "http://127.0.0.1:12211/api/organizations/<org>/documents?limit=3" | head -c 400
 ```
+
+The suite side — `check` opens the store **and migrates it**, so point it at a copy of the copy in a
+throwaway directory, never at the directory a running `serve` is using:
 
 ```bash
-sqlite3 /backup/state-<date>.db 'select count(*) from index_ledger; select key, value from settings;'
+mkdir -p /tmp/restore-check && cp /backup/state-<date>.db /tmp/restore-check/state.db
+DATA_DIR=/tmp/restore-check papra-suite check
+DATA_DIR=/tmp/restore-check papra-suite ledger --status
 ```
 
-**Stop here if** the restore does not answer with real row counts. Do not continue to any step that
-writes.
+**Expect** `check` to exit 0 with its usual readout and `ledger --status` to print the same `refs`,
+`current` and `delivered` numbers as the live store. The Papra call returns real document objects.
+
+**Stop here if** the restore does not answer through those two programs. Do not continue to any step
+that writes.
 
 ### A2. Measure what `tailscale serve` forwards (runbook Step 0b)
 

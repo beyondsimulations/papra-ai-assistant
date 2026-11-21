@@ -914,14 +914,18 @@ ordered operation:
    step 3's proof is for is the interval the refusal cannot see — a queue that is half
    drained while the loops have already stopped claiming, which nothing refuses for you.
 
-**The row is not a kill switch mid-process, and the handover order is what makes that safe.**
+**The row is not a kill switch mid-process for the title loop, and the content loop checks it twice.**
 `serve` decides whether to start the legacy OCR and title loops from `PAPRA_LEGACY_WORKERS` at
 startup, while `deliver_content` reads `legacy_workers` from the `settings` row on every write.
 `_sync_settings_from_config` rewrites the row from the environment at every start, and the
 two-writer refusal checks the pair the process is actually running with, so restarting into
-`PAPRA_LEGACY_WORKERS=false` is the switch. Editing the row by hand beside a running `serve` instead
-opens both writers for the life of that process — which is why step 3 is a restart followed by a
-read of the same command, not an update of a value.
+`PAPRA_LEGACY_WORKERS=false` is the switch. Editing the row by hand beside a running `serve` is not a
+restart, so the loops keep existing for the life of that process — what changed is what they may do:
+the content worker re-reads `index_content_delivery` after its last model call and immediately before
+the PATCH, so a handover that lands mid-document discards the transcription instead of writing it,
+and the title worker refuses its claim while `index_metadata_delivery` is on. Two things the row still
+does **not** do: it never stops a loop that is already running, and it cannot see another process — so
+step 3 remains a restart followed by a read of the same command, not an update of a value.
 
 **How much text a delivery may take away.** Papra keeps no previous version of `content`: an
 overwrite is not a change you can review afterwards, it is the old text gone. That makes one

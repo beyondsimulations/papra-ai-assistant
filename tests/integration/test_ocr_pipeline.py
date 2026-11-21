@@ -73,7 +73,7 @@ async def test_ocr_and_title_end_to_end(stack):
         title_llm = LLMClient(server.url, "k", "title-model")
 
         # OCR worker
-        markdown = await run_ocr_job(papra, ocr_llm, job, config=config)
+        markdown = await run_ocr_job(papra, ocr_llm, job, config=config, store=store)
         assert PAGE_ONE_MARKDOWN in markdown and PAGE_TWO_MARKDOWN in markdown
         store.mark_job_done(job.id)
         on_job_done(store, job, ocr_result=markdown)

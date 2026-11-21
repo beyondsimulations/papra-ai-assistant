@@ -205,14 +205,29 @@ class SweepResult:
 
 
 async def run_ocr_job(papra: PapraClient, ocr_llm: LLMClient, job: Job, *,
-                      config) -> str:
-    """Download, render, transcribe per page, write back; returns the markdown.
+                      config, store: Store) -> str | None:
+    """Download, render, transcribe per page, write back; returns the markdown, or None if skipped.
 
     Pages are rendered LAZILY, one at a time, off the event loop
     (asyncio.to_thread): rendering is CPU-bound (0.6-3s for 50 pages) and
     holding every page PNG across the per-page LLM calls would balloon
     memory (~290MB for a crafted 50-page document).
+
+    Returns `None` — never `""` — when the job is skipped. `worker_loop` treats any `str` as a
+    finished extraction and runs `on_job_done`, which enqueues the title job; an empty string would
+    announce a successful transcription of nothing and send the title model off to name a document
+    after text that was never read.
     """
+    if store.settings_flag("index_content_delivery"):
+        # The same refusal `run_title_job` has made since the metadata handover, on the column this
+        # loop owns by default. `serve` refuses to start both writers, but it decides that once, at
+        # startup, from its own configuration — while the loops are per process and `content`
+        # and the settings row live in a shared `state.db`. A second process, or a row edited
+        # beside a running `serve`, therefore leaves this loop armed and ungated. Checked before
+        # any model spend: a job nobody may act on should not cost a vision request per page.
+        logger.info("ocr job skipped: papra=%s job=%s — Papra's text belongs to the index bridge "
+                    "while index_content_delivery is on", job.document_id, job.id)
+        return None
     pdf_bytes = await papra.download_file(job.papra_org_id, job.document_id)
     if len(pdf_bytes) > config.max_document_bytes:
         raise ValueError(f"document too large for OCR: {len(pdf_bytes)} bytes over "
@@ -248,6 +263,24 @@ async def run_ocr_job(papra: PapraClient, ocr_llm: LLMClient, job: Job, *,
             )
         )
     markdown = assemble_markdown(page_markdowns)
+    if indexing.extraction_is_empty(markdown):
+        # A vision endpoint answering 200 with an empty string for every page assembles to "\n\n",
+        # which is truthy, and used to be PATCHed over the document's text with the job marked done.
+        # The page-count guard above catches "there were no pages"; this catches "there were pages
+        # and the model said nothing about them". Failing visibly is the point: a job that fails
+        # gets retried and shows up in `jobs --kind ocr`, while one that succeeds has erased the
+        # archive and looks like a transcription of a blank document.
+        raise ValueError(f"transcription came back empty for document {job.document_id} "
+                         f"({limit} pages transcribed, nothing assembled): not writing it over "
+                         f"Papra's text")
+    # The handover may have landed while this job was running — OCR is one model request per
+    # page, minutes for a long document — and the loops are per process while the column and the
+    # settings row are shared. Read again, after the last await, immediately before the write.
+    if store.settings_flag("index_content_delivery"):
+        logger.warning("ocr job result discarded: papra=%s job=%s — the index bridge took "
+                       "ownership of Papra's text while this job was running, so the "
+                       "transcription is not ours to write", job.document_id, job.id)
+        return None
     await papra.update_document(job.papra_org_id, job.document_id, content=markdown)
     return markdown
 
@@ -431,7 +464,8 @@ async def serve(config, *, stop: asyncio.Event | None = None,
         for _ in range(config.ocr_concurrency):
             tasks.append(asyncio.create_task(worker_loop(
                 store, kind="ocr",
-                handler=lambda job: run_ocr_job(papra, ocr_llm, job, config=config),
+                handler=lambda job: run_ocr_job(papra, ocr_llm, job, config=config,
+                                                store=store),
             ), name="ocr-worker"))
         tasks.append(asyncio.create_task(worker_loop(
             store, kind="title",

@@ -123,7 +123,7 @@ async def test_run_ocr_job_writes_back_assembled_markdown(store, config):
     papra = StubPapra(pdf_bytes)
     llm, calls = make_llm(["# Seite eins", "# Seite zwei"])
 
-    markdown = await run_ocr_job(papra, llm, make_job(store), config=config)
+    markdown = await run_ocr_job(papra, llm, make_job(store), config=config, store=store)
 
     assert markdown == "# Seite eins\n\n# Seite zwei"
     assert calls["n"] == 2  # one request per page
@@ -143,7 +143,7 @@ async def test_run_ocr_job_raises_on_zero_page_pdf(store, config):
     llm, calls = make_llm(["# md"])
 
     with pytest.raises(ValueError, match="no pages to transcribe"):
-        await run_ocr_job(papra, llm, make_job(store), config=config)
+        await run_ocr_job(papra, llm, make_job(store), config=config, store=store)
 
     assert calls["n"] == 0  # no LLM calls for a pageless document
     assert papra.content_updates == []  # nothing written back
@@ -171,10 +171,143 @@ async def test_a_negative_ocr_max_pages_refuses_rather_than_emptying_the_documen
 
     with pytest.raises(ValueError, match="no pages to transcribe"):
         await run_ocr_job(papra, llm, make_job(store),
-                          config=replace(config, ocr_max_pages=-3))
+                          config=replace(config, ocr_max_pages=-3), store=store)
 
     assert calls["n"] == 0
     assert papra.content_updates == []      # the assertion that matters: no empty write
+
+
+async def test_the_ocr_job_is_skipped_while_the_index_bridge_owns_the_text(store, config):
+    """The handover has to hold at the writer, not only where the worker loop was built.
+
+    `serve` refuses to start both writers, but that decision is read once, per process, from that
+    process's own configuration — while the column they both write lives in a shared `state.db`. A
+    second process, or a settings row edited beside a running `serve`, therefore leaves this loop
+    running and ungated. `run_title_job` has refused its claim since the metadata handover landed;
+    this is the same refusal on the content side, and it is the reason the flag is passed in at all.
+
+    Nothing is asked of the model either: a job nobody may act on should not cost a vision request
+    per page.
+    """
+    import fitz
+
+    pdf = fitz.open()
+    pdf.new_page()
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+    papra = StubPapra(pdf_bytes)
+    llm, calls = make_llm(["# Seite eins"])
+    store.set_setting("index_content_delivery", "true")
+
+    result = await run_ocr_job(papra, llm, make_job(store), config=config, store=store)
+
+    assert result is None                      # None, not "": see the title-job test below
+    assert calls["n"] == 0                      # no model spend on a job we may not act on
+    assert papra.content_updates == []          # and no write into the archive
+
+
+async def test_a_handover_that_lands_mid_ocr_stops_the_write(store, config):
+    """The claim-time check alone is not enough, because OCR is long.
+
+    A job claimed before the handover finishes minutes later, after one request per page, and the
+    PATCH would then land after the flag went on. The setting is therefore read again after the last
+    await and immediately before the write — the same shape as the generation fence in
+    `deliver_content`, for the same reason: the window is the awaits, not the arithmetic.
+    """
+    import fitz
+
+    from papra_suite.llm_client import LLMClient
+
+    pdf = fitz.open()
+    pdf.new_page()
+    pdf.new_page()
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # the operator flips the flag and recreates, while this job is mid-flight
+            store.set_setting("index_content_delivery", "true")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "# Seite"}}]})
+
+    llm = LLMClient("http://llm.test", "k", "m", backoff_base_s=0.0,
+                    transport=httpx.MockTransport(handler))
+    papra = StubPapra(pdf_bytes)
+
+    result = await run_ocr_job(papra, llm, make_job(store), config=config, store=store)
+
+    assert calls["n"] == 2                       # the transcription really ran
+    assert result is None
+    assert papra.content_updates == []           # and still never reached Papra
+
+
+async def test_an_empty_transcription_is_refused_rather_than_written(store, config):
+    """A vision endpoint that answers `200 content:""` must not empty the archive.
+
+    `assemble_markdown` is `"\n\n".join(pages)`, so pages that came back blank produce `"\n\n"` —
+    truthy, and it used to reach `update_document(content=...)` with the job marked `done`. This is
+    the same act as the `limit <= 0` wipe fixed next door, arriving from the other direction: the
+    document had pages, the model just said nothing about them.
+    """
+    import fitz
+
+    pdf = fitz.open()
+    pdf.new_page()
+    pdf.new_page()
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+    papra = StubPapra(pdf_bytes)
+    llm, calls = make_llm(["  \n "])
+
+    with pytest.raises(ValueError, match="came back empty"):
+        await run_ocr_job(papra, llm, make_job(store), config=config, store=store)
+
+    assert calls["n"] == 2                        # both pages were asked
+    assert papra.content_updates == []            # nothing was written back
+
+
+async def test_a_skipped_ocr_job_leaves_no_title_job_behind(store, config):
+    """Why the refusal returns `None` and not `""`.
+
+    `worker_loop` treats any `str` result as a finished extraction and runs `on_job_done`, which
+    enqueues the title job. An empty string would therefore be a successful transcription of nothing
+    and would send a title model off to name the document after text that was never read. `None` is
+    the value that means "nothing happened here".
+    """
+    import fitz
+
+    pdf = fitz.open()
+    pdf.new_page()
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+    papra = StubPapra(pdf_bytes)
+    llm, calls = make_llm(["# Seite eins"])
+    store.set_setting("index_content_delivery", "true")
+    make_job(store)
+
+    original_claim = store.claim_next_job
+    state = {"claims": 0}
+
+    def claim(kind):
+        # the loop never returns on its own, so stop it the way the other loop tests do
+        state["claims"] += 1
+        if state["claims"] > 1:
+            raise KeyboardInterrupt()
+        return original_claim(kind)
+
+    store.claim_next_job = claim
+    with pytest.raises(KeyboardInterrupt):
+        await worker_loop(store, kind="ocr", idle_sleep_s=0,
+                          handler=lambda j: run_ocr_job(papra, llm, j, config=config, store=store))
+
+    jobs = store.list_jobs()
+    assert calls["n"] == 0
+    # drained, so the handover's "prove the queue empty" step can reach zero…
+    assert [j.kind for j in jobs if j.status == "done"] == ["ocr"]
+    # …with no title job invented for a document that was never read
+    assert [j.kind for j in jobs if j.status == "pending"] == []
 
 
 async def test_run_ocr_job_renders_pages_lazily(store, config, monkeypatch):
@@ -197,7 +330,7 @@ async def test_run_ocr_job_renders_pages_lazily(store, config, monkeypatch):
 
     monkeypatch.setattr(pipeline_mod, "render_page", spy_render_page)
 
-    markdown = await run_ocr_job(papra, llm, make_job(store), config=config)
+    markdown = await run_ocr_job(papra, llm, make_job(store), config=config, store=store)
 
     assert rendered == [0, 1, 2]  # one render call per page index
     assert calls["n"] == 3
@@ -230,7 +363,7 @@ async def test_run_ocr_job_caps_pages_at_ocr_max_pages(store, monkeypatch, caplo
     monkeypatch.setattr(pipeline_mod, "render_page", spy_render_page)
 
     with caplog.at_level(logging.WARNING):
-        markdown = await run_ocr_job(papra, llm, make_job(store), config=capped)
+        markdown = await run_ocr_job(papra, llm, make_job(store), config=capped, store=store)
 
     assert rendered == [0, 1]  # page 3 is never rendered (the memory bound)
     assert calls["n"] == 2  # page 3 never reaches the vision model (the cost bound)
@@ -267,7 +400,7 @@ async def test_run_ocr_job_forwards_configured_dpi_and_pixel_budget(store, monke
 
     monkeypatch.setattr(pipeline_mod, "render_page", spy_render_page)
 
-    await run_ocr_job(papra, llm, make_job(store), config=custom)
+    await run_ocr_job(papra, llm, make_job(store), config=custom, store=store)
 
     assert custom.ocr_dpi != 150 and custom.ocr_page_pixel_budget != 2_000_000
     assert seen == [(custom.ocr_dpi, custom.ocr_page_pixel_budget)]
@@ -280,7 +413,7 @@ async def test_run_ocr_job_rejects_oversized_document(store, config):
     llm, calls = make_llm(["# md"])
 
     with pytest.raises(ValueError, match="too large"):
-        await run_ocr_job(papra, llm, make_job(store), config=config)
+        await run_ocr_job(papra, llm, make_job(store), config=config, store=store)
 
     assert calls["n"] == 0
     assert papra.content_updates == []
@@ -304,7 +437,7 @@ async def test_run_ocr_job_refuses_at_the_configured_ceiling_not_the_constant(st
     tight = load_config({**BASE_ENV, "DATA_DIR": "/tmp/x", "PAPRA_MAX_DOCUMENT_BYTES": "8"})
 
     with pytest.raises(ValueError, match="too large"):
-        await run_ocr_job(papra, llm, make_job(store), config=tight)
+        await run_ocr_job(papra, llm, make_job(store), config=tight, store=store)
 
     assert calls["n"] == 0
     assert papra.content_updates == []
@@ -414,7 +547,8 @@ async def test_worker_loop_processes_and_transitions(store, config):
     store.claim_next_job = claim
     with pytest.raises(_StopLoop):
         await worker_loop(store, kind="ocr",
-                          handler=lambda job: run_ocr_job(papra, llm, job, config=config))
+                          handler=lambda job: run_ocr_job(papra, llm, job, config=config,
+                                                          store=store))
 
     jobs = store.list_jobs()
     assert [j.kind for j in jobs if j.status == "done"] == ["ocr"]
@@ -446,7 +580,8 @@ async def test_worker_loop_transitions_before_marking_done(store, config):
     store.mark_job_done = mark_job_done
     with pytest.raises(_Crash):
         await worker_loop(store, kind="ocr",
-                          handler=lambda job: run_ocr_job(papra, llm, job, config=config))
+                          handler=lambda job: run_ocr_job(papra, llm, job, config=config,
+                                                          store=store))
 
     jobs = store.list_jobs()
     title_jobs = [j for j in jobs if j.kind == "title"]
@@ -480,7 +615,8 @@ async def test_worker_loop_survives_claim_failure(store, config):
     store.claim_next_job = claim
     with pytest.raises(KeyboardInterrupt):
         await worker_loop(store, kind="ocr", idle_sleep_s=0,
-                          handler=lambda job: run_ocr_job(papra, llm, job, config=config))
+                          handler=lambda job: run_ocr_job(papra, llm, job, config=config,
+                                                          store=store))
 
     jobs = store.list_jobs()
     # the job was processed despite the failed claim
@@ -909,7 +1045,8 @@ async def test_worker_loop_fails_ocr_when_a_page_is_truncated(store, config, cap
     with caplog.at_level(logging.INFO):
         with pytest.raises(KeyboardInterrupt):
             await worker_loop(store, kind="ocr", idle_sleep_s=0,
-                              handler=lambda job: run_ocr_job(papra, llm, job, config=config))
+                              handler=lambda job: run_ocr_job(papra, llm, job, config=config,
+                                                              store=store))
 
     jobs = store.list_jobs()
     ocr_jobs = [entry for entry in jobs if entry.kind == "ocr"]
@@ -958,7 +1095,7 @@ async def test_run_ocr_job_renders_off_the_event_loop(store, config, monkeypatch
 
     ticker_task = asyncio.get_running_loop().create_task(ticker())
     try:
-        await run_ocr_job(papra, llm, make_job(store), config=config)
+        await run_ocr_job(papra, llm, make_job(store), config=config, store=store)
     finally:
         stop_ticker.set()
         await ticker_task

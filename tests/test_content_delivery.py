@@ -402,6 +402,9 @@ DEGRADED_TEXT = "Rechnung 4711 " * 40            # 560 chars: non-blank, and a t
 FULL_TEXT = "Rechnung 4711 " * 400               # 5600 chars, the same document extracted properly
 #: A whitespace-only extraction: not empty to `len()`, empty to the guard.
 BLANK_PAGE = "\n  \t "
+#: Longer than `FULL_TEXT`, so a policy that only protects against losing text would deliver it.
+#: `fill_only` must not: the column already holds something, and that is the whole promise.
+LONGER_TEXT = FULL_TEXT + " Zusatztext"
 
 
 def shrink_store(store, fake_kz, fake_papra, *, held: str, policy: str | None = None,
@@ -485,12 +488,19 @@ async def test_the_ratio_boundary_is_inclusive(store, fake_kz, fake_papra):
 
 async def test_fill_only_never_overwrites_a_non_empty_column_but_fills_an_empty_one(store, fake_kz,
                                                                                    fake_papra):
-    """The operator's most conservative mode: this bridge only ever adds text to a blank column."""
+    """The operator's most conservative mode: this bridge only ever adds text to a blank column.
+
+    The new text here is LONGER than what Papra holds, and that is the whole point of the shape. It
+    used to be 980 characters against a 5 600-character baseline whose refuse threshold is 2 800, so
+    plain `refuse` refused it for the opposite reason and deleting the `fill_only` branch left the
+    whole suite green: the assertion never distinguished the modes. Longer-than-held is the case
+    only `fill_only` refuses: `refuse` would deliver it, since a longer replacement loses nothing.
+    """
     shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT, policy="fill_only")
 
-    assert await deliver(store, fake_papra, "better text that is longer than what papra holds "
-                                            * 20) == SKIPPED_SHRINK
+    assert await deliver(store, fake_papra, LONGER_TEXT) == SKIPPED_SHRINK
     assert fake_papra.patched == []
+    assert fake_papra.document["content"] == FULL_TEXT    # the column is untouched, not blanked
 
     shrink_store(store, fake_kz, fake_papra, held="", policy="fill_only")
     assert await deliver(store, fake_papra, FULL_TEXT) == "delivered"
@@ -625,6 +635,59 @@ def test_the_default_policy_refuses(tmp_path):
     config = load_config({**BASE_ENV, "DATA_DIR": str(tmp_path)})
     assert config.content_shrink_policy == "refuse"
     assert config.content_shrink_ratio == 0.5
+
+
+async def test_a_papra_record_without_a_content_key_is_not_read_as_an_empty_column(store, fake_kz,
+                                                                                   fake_papra):
+    """"Papra did not tell me its text" is not the same sentence as "Papra holds nothing".
+
+    Measured on the pinned container: `GET …/documents/{id}` always answers with `content` as a
+    string (`''` before anything has been extracted), while the list endpoint omits the key
+    entirely. So this shape is not today's — which is precisely why the failure direction has to be
+    the safe one. A Papra that renames the column or answers `null` would otherwise be read as a
+    blank column, the gate would open (nothing to lose), and every diverged reference would be
+    "repaired" by overwriting text nobody read, with a receipt and a green `repaired` counter.
+
+    Three lines away the same call already reads a missing `originalSha256Hash` fail-closed; this is
+    the same conservatism, applied to the field the write actually destroys.
+    """
+    shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT)
+    del fake_papra.document["content"]
+
+    with pytest.raises(IndexFailed, match="did not answer"):
+        await deliver(store, fake_papra, FULL_TEXT)
+
+    assert fake_papra.patched == []
+    assert "content" not in fake_papra.document     # nothing was written back into the record
+    assert store.ledger_get(ORG, DOC_ID).delivered_sha is None    # and no receipt was earned
+
+
+async def test_a_content_key_that_is_not_text_is_refused_the_same_way(store, fake_kz, fake_papra):
+    """`null` is the other unreadable answer, and it must not be read as "" either.
+
+    `current.get("content") or ""` collapses absent, null, and empty into one value. The first two
+    mean "I do not know", the third means "there is nothing", and only the third is fillable.
+    """
+    shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT)
+    fake_papra.document["content"] = None
+
+    with pytest.raises(IndexFailed, match="did not answer"):
+        await deliver(store, fake_papra, FULL_TEXT)
+
+    assert fake_papra.patched == []
+    assert store.ledger_get(ORG, DOC_ID).delivered_sha is None
+
+
+async def test_an_empty_column_is_still_fillable(store, fake_kz, fake_papra):
+    """The case the gate exists to serve must survive the new refusal.
+
+    A present, empty string is Papra answering "there is nothing here" — not an unreadable record —
+    and filling it is the reason `refuse` is not simply "never write".
+    """
+    shrink_store(store, fake_kz, fake_papra, held="")
+
+    assert await deliver(store, fake_papra, FULL_TEXT) == "delivered"
+    assert fake_papra.document["content"] == FULL_TEXT
 
 
 async def test_a_rebuild_between_the_read_and_the_patch_is_not_written_into_the_record(

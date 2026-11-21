@@ -572,7 +572,24 @@ async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocumen
         raise IndexFailed(
             f"document deleted in papra, not writing: {ref.papra_document_id}",
             permanent=True)
-    papra_content = current.get("content") or ""
+    if "content" not in current:
+        # "Papra did not tell me" is not "Papra holds nothing". Read as an empty column this opens
+        # the shrink gate (`if not held.strip()` below means nothing to lose) and every diverged
+        # reference would then be "repaired" by overwriting text nobody read — with a receipt and a
+        # green `repaired` counter. Measured on the pinned container: `GET …/documents/{id}` always
+        # answers with `content` as a string, `''` before extraction, while the list endpoint omits
+        # the key entirely. So this is a future-shape guard, and the direction it fails in is the
+        # one that cannot be undone: retryable, because the next Papra build may answer again.
+        raise IndexFailed(
+            f"papra did not answer with a text column for {ref.papra_document_id}: the record has "
+            f"no content field, and an unreadable column is not an empty one")
+    if not isinstance(current["content"], str):
+        # `null` is the same statement in a different type, and `or ""` would have folded it into
+        # "fillable" exactly like the case above.
+        raise IndexFailed(
+            f"papra did not answer with a text column for {ref.papra_document_id}: content is "
+            f"{type(current['content']).__name__}, not text")
+    papra_content = current["content"]
     if sha == sha_of(papra_content):
         if ref.delivered_sha != sha:
             # Someone else — Papra's own pass, an earlier run of this very function — put
