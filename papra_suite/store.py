@@ -760,6 +760,17 @@ class Store:
                 (key, value),
             )
 
+    def _read_shrink_refusal_row(self) -> str | None:
+        """The raw `content_shrink_refusals` value, or None when nothing has been refused yet.
+
+        A method rather than an inline `SELECT` for the same reason `_read_cleanup_row` and
+        `_read_repair_row` are: the counter's correctness is about what this read is inside, and a
+        test can only show that if the read can be watched.
+        """
+        row = self._conn.execute("SELECT value FROM settings WHERE key = ?",
+                                 (CONTENT_SHRINK_REFUSALS_SETTING,)).fetchone()
+        return row["value"] if row else None
+
     def record_shrink_refusal(self, *, papra_org_id: str, papra_document_id: str,
                               held_chars: int, new_chars: int, policy: str) -> int:
         """Count a content write this bridge refused to make, and stamp which document it was.
@@ -778,25 +789,47 @@ class Store:
         `check` is the only view an operator has, and "4 refusals" without a document to open is not
         actionable.
 
-        Returns the new total. A settings row edited into nonsense is treated as zero rather than an
-        error: the refusal has to be recorded whatever the bookkeeping looks like.
+        Returns the new total. A settings row edited into nonsense is treated as zero rather than
+        an error: the refusal has to be recorded whatever the bookkeeping looks like.
+
+        The read and the write are one `BEGIN IMMEDIATE` transaction, so a refusal recorded by
+        another process at the same moment is serialised behind this one instead of being
+        overwritten. The scope is that: the write lock is held for these two statements, and if it
+        cannot be taken within the connection's busy timeout the exception propagates to the caller
+        — which is the delivery path, already able to handle a store that will not answer, and the
+        refusal it just made is then uncounted rather than counted wrongly.
         """
         payload = json.dumps({"papra_org_id": papra_org_id, "papra_document_id": papra_document_id,
                               "held_chars": int(held_chars), "new_chars": int(new_chars),
                               "policy": policy, "at": _iso(datetime.now(UTC))}, sort_keys=True)
-        with self._lock, self._conn:
-            row = self._conn.execute("SELECT value FROM settings WHERE key = ?",
-                                     (CONTENT_SHRINK_REFUSALS_SETTING,)).fetchone()
+        with self._lock:
+            # BEGIN IMMEDIATE: one settings row is read, incremented and written back, and
+            # pysqlite opens its transaction at the first DML — so without this the read above
+            # runs unlocked while only the write is locked. `serve`'s verification pass and an
+            # operator's `papra-suite backfill` both deliver content, so both can refuse at the
+            # same instant. Measured before this was fixed: a second connection committed its
+            # refusal between the read and the write here, and the method returned the
+            # pre-increment total while the other process's refusal vanished. It is the only
+            # record that a refusal happened at all, so "counted a little low" is not a
+            # smaller-version-of-correct — it is a refusal nobody can find.
+            self._conn.execute("BEGIN IMMEDIATE")
             try:
-                total = int((row["value"] if row else "0").strip())
-            except ValueError:
-                total = 0
-            total += 1
-            for key, value in ((CONTENT_SHRINK_REFUSALS_SETTING, str(total)),
-                               (CONTENT_SHRINK_LAST_SETTING, payload)):
-                self._conn.execute(
-                    "INSERT INTO settings (key, value) VALUES (?, ?)"
-                    " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+                raw = self._read_shrink_refusal_row()
+                try:
+                    total = int((raw if raw is not None else "0").strip())
+                except ValueError:
+                    total = 0
+                total += 1
+                for key, value in ((CONTENT_SHRINK_REFUSALS_SETTING, str(total)),
+                                   (CONTENT_SHRINK_LAST_SETTING, payload)):
+                    self._conn.execute(
+                        "INSERT INTO settings (key, value) VALUES (?, ?)"
+                        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (key, value))
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
         return total
 
     def list_setting_keys(self, *, prefix: str | None = None) -> list[str]:

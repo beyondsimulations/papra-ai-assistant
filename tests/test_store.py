@@ -1279,3 +1279,52 @@ def test_list_setting_keys_on_an_unmigrated_store_is_an_error(tmp_path):
             fresh.list_setting_keys()
     finally:
         fresh.close()
+
+
+def test_a_shrink_refusal_holds_the_write_lock_while_it_counts(store, tmp_path, monkeypatch):
+    """A refusal that loses its increment is a refusal that never happened, anywhere.
+
+    `record_shrink_refusal` reads the settings row, adds one, and writes it back, and
+    pysqlite does not open a transaction until the first DML — so without `BEGIN
+    IMMEDIATE` the read sits outside any lock while the write lands inside one. Both
+    writers of content can refuse at the same moment (`serve`'s verification pass and an
+    operator's `papra-suite backfill`), and the counter is the only place a refusal is
+    recorded at all: `check` prints it, and the document keeps Papra's older text with no
+    row of its own to say so.
+
+    Measured before this test existed, with an independent connection committing `7`
+    between the read and the write: the call returned `1` and the row read `1`. The other
+    process's refusal was not counted, and nothing reported a problem. Proven the way the
+    three earlier counters were — the read itself attempts a second connection's write,
+    which must be refused rather than overwritten.
+    """
+    from papra_suite.store import CONTENT_SHRINK_REFUSALS_SETTING
+
+    store.set_setting(CONTENT_SHRINK_REFUSALS_SETTING, "1")
+    other = Store(tmp_path / "state.db")
+    other._conn.execute("PRAGMA busy_timeout=50")
+    real_read = Store._read_shrink_refusal_row
+    observed = []
+
+    def spy(self):
+        value = real_read(self)
+        try:
+            other._conn.execute("BEGIN IMMEDIATE")
+            other._conn.execute("UPDATE settings SET value = '7' WHERE key = ?",
+                                (CONTENT_SHRINK_REFUSALS_SETTING,))
+            other._conn.commit()
+            observed.append("second connection wrote during the read")
+        except sqlite3.OperationalError:
+            observed.append("refused")        # the write lock is held: correct
+            other._conn.rollback()
+        return value
+
+    monkeypatch.setattr(Store, "_read_shrink_refusal_row", spy)
+    try:
+        assert store.record_shrink_refusal(papra_org_id="org_a", papra_document_id="doc-1",
+                                           held_chars=900, new_chars=10,
+                                           policy="refuse") == 2
+        assert observed == ["refused"]
+        assert store.get_setting(CONTENT_SHRINK_REFUSALS_SETTING) == "2"
+    finally:
+        other.close()
