@@ -528,7 +528,10 @@ def _content_shrink_line(group: dict) -> str:
     """
     last = group["last"]
     tail = ""
-    if isinstance(last, dict) and last.get("papra_document_id"):
+    # Guard the fields the sentence uses, not just one of them: `last` is a settings row an operator
+    # can hand-edit, and a row with a document id and no org used to make `check` raise KeyError
+    # inside the group whose whole job is to report on hand-edited rows.
+    if isinstance(last, dict) and last.get("papra_document_id") and last.get("papra_org_id"):
         tail = (f" last={last['papra_org_id']}/{last['papra_document_id']} "
                 f"({last.get('held_chars')}->{last.get('new_chars')} chars)")
     return (f"content shrink: policy={group['policy']} ratio={group['ratio']} "
@@ -555,7 +558,10 @@ def _check_exit_code(facts: dict) -> int:
     every other group in this readout is information rather than a refusal: this is not "check found
     something interesting", it is "the configuration cannot run as written".
     """
-    if (facts.get("mcp") or {}).get("state") == "refused":
+    # Indexed, not `.get`-guarded: `_check_facts` assigns `facts["mcp"]` on both its success and its
+    # failure path, and the text renderer already indexes it directly. A defensive read here turns a
+    # renamed group into exit 0 — a gate that reports success precisely when the readout broke.
+    if facts["mcp"]["state"] == "refused":
         return 2
     return 0
 
@@ -572,8 +578,12 @@ def _index_target_facts(config) -> dict:
     answer on a machine whose network is down (runbook A.1b); this reports configuration, and a
     configuration that is reachable and one that is not look identical here on purpose.
     """
+    # No `getattr(..., False)`: `kreuzakt_url_from_env` is a required field of the config
+    # dataclass, so a default here could only fire on a rename — and it would fire by printing
+    # `(default)` beside a URL the operator did choose, the exact misreading this group
+    # exists to prevent.
     return {"base_url": config.kreuzakt_base_url,
-            "from_env": bool(getattr(config, "kreuzakt_url_from_env", False)),
+            "from_env": bool(config.kreuzakt_url_from_env),
             "contacted": False}
 
 

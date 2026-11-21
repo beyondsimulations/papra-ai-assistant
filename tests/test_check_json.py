@@ -537,3 +537,72 @@ def test_the_readme_json_sample_carries_every_group_the_command_emits(monkeypatc
     extra = sorted(set(sample[0]) - set(facts))
     assert not missing, f"README's sample omits: {missing}"
     assert not extra, f"README's sample documents groups that no longer exist: {extra}"
+
+
+def test_a_missing_group_is_a_bug_not_a_pass(monkeypatch, tmp_path):
+    """`_check_exit_code` indexes its groups, so a rename cannot report success.
+
+    This is the gate: `papra-suite check && restart` runs over ssh, and the whole reason a refused
+    listener exits 2 is that a status of 0 here is taken as permission to start a container. Reading
+    `facts.get("mcp")` made that permission the DEFAULT — rename the group, or build the facts dict
+    from another code path, and the refused listener is green again with the line still printing
+    `refused` above it.
+    """
+    import pytest
+
+    import papra_suite.__main__ as entry
+
+    facts = {"mcp": {"state": "refused", "reason": "no public url"}}
+    assert entry._check_exit_code(facts) == 2
+    del facts["mcp"]
+    with pytest.raises(KeyError):
+        entry._check_exit_code(facts)
+
+
+def test_the_index_target_reports_the_config_field_rather_than_a_default(monkeypatch, tmp_path):
+    """`from_env` has no fallback, because the fallback is the misreading this group prevents.
+
+    `kreuzakt_url_from_env` is a required dataclass field, so `getattr(config, ..., False)` could
+    only have fired on a rename — and then `check` would print `(default)` beside a URL the operator
+    did set, which is the one sentence this readout exists to make impossible.
+    """
+    import types
+
+    import pytest
+
+    import papra_suite.__main__ as entry
+    from papra_suite.config import load_config
+
+    for key, value in BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("PAPRA_KREUZAKT_URL", "http://kreuzakt:3000")
+    config = load_config()
+
+    assert entry._index_target_facts(config)["from_env"] is True
+
+    stripped = types.SimpleNamespace(kreuzakt_base_url=config.kreuzakt_base_url)
+    with pytest.raises(AttributeError):
+        entry._index_target_facts(stripped)
+
+
+def test_a_hand_edited_shrink_row_with_no_org_is_printed_not_raised():
+    """The group that reports on hand-edited settings rows must survive one it cannot read.
+
+    `content shrink:` is rendered from `settings`, which README documents as an interface an
+    operator may edit. The sentence printed the org and the document id while guarding only the
+    id, so a row with an id and no org raised KeyError — and `check` is the command meant to
+    tell the operator the row is odd.
+    """
+    import papra_suite.__main__ as entry
+
+    group = {"policy": "refuse", "ratio": 0.5, "refusals": 1,
+             "last": {"papra_document_id": "doc-1", "held_chars": 900, "new_chars": 10}}
+    line = entry._content_shrink_line(group)
+    assert "refused=1" in line
+    assert "last=" not in line, "the tail was printed from a row with no org to name"
+
+    whole = {"policy": "refuse", "ratio": 0.5, "refusals": 1,
+             "last": {"papra_document_id": "doc-1", "papra_org_id": "org-a",
+                      "held_chars": 900, "new_chars": 10}}
+    assert "last=org-a/doc-1" in entry._content_shrink_line(whole)
