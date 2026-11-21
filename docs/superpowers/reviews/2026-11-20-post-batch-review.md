@@ -635,3 +635,53 @@ not enough). And `ruff check --select E501` does not report a line carrying a `#
 172-character line passes with the pragma and is flagged the moment the pragma is renamed, which is why
 the three remaining 103–107 character lines in the package are all `# noqa: BLE001 - …` lines and all
 pre-date this range. Line length has to be measured independently of the lint gate.
+
+---
+
+## Addendum (2026-11-21): the Advisor round on the closure claims, and what measurement changed
+
+A completion review of `a9b2270` challenged five closure claims. Four held up as worded; two did not,
+and one of those was a real defect sitting behind a claim of closure. Recorded here because the
+pattern is the same one this file keeps recording: a claim stated one step further than the evidence.
+
+**The equality branch recorded a receipt under a dead epoch — real, fixed in this commit.** The
+`9e68db5` message said the per-reference epoch check stops a delivery receipt from a comparison that
+was never made against this document. It does, for the *next* reference; for the reference already in
+flight, nothing checked. The store does not catch it either: `ledger_record_delivery` matches the row
+against the generation it is handed, and a rebuild changes which generations resolve *without
+rewriting the row*, so the row still agrees with an epoch that no longer exists. Measured before the
+fix, with the rebuild landing in Papra's read and the refusal history charged first: outcome
+`skipped-current`, `delivered_sha` set to the destroyed index's text, `delivered_at` to that index's
+`updated_at`, and `delivery_failures` **4 → 0** in the same statement — a delivery that arrives clears
+the refusal history, so the ceiling that stops us re-writing a record Papra has refused four times was
+spent by a comparison against bytes this document may not hold. The equality branch now re-reads the
+epoch before its write, like the PATCH branch already did. Two mutants: guard never fires (test fails),
+guard placed after the write (test fails).
+
+**The Host/Origin reason was wrong, and the test that was supposed to cover it was blind to it.** The
+paragraph added in `5c3cef7` said a `websocket` scope "has nothing for it to look at". It has headers,
+including `Host` and `Origin`; the skip is harmless because nothing is reachable over such a scope, not
+because the fields are missing. That distinction mattered because the pinned test asserted
+`[route.path] == ["/mcp"]`, and a `WebSocketRoute("/mcp", …)` satisfies that exactly — measured on a
+two-app pair: path lists identical, type lists `Route` vs `WebSocketRoute`. The test now pins the type
+as well, which is the assertion the paragraph can point at.
+
+**"Picked up by the next sweep or backfill" was wrong.** `a9b2270`'s message drew that conclusion from
+"`failed` does not absorb a fresh ask". Those are different claims, and the second half had not been
+measured: `enqueue_ocr_job` records the document as seen immediately after enqueueing, and the sweep
+skips seen documents (its own ordering note says so). So for these exact bytes the automatic path is
+*nothing* — a fresh row arrives when Papra reports different bytes, or when an operator names the row
+with `jobs --reset`, which `test_reset_job_revives_failed_job` pins. The test's docstring now says
+that, and names the two store tests that pin each half.
+
+**Two wording rules recorded.** A poisoned branch that leaves the suite green proves the branch is
+*unexercised by the suite*; it does not prove unreachability — that rests on the control-flow argument
+(the `c52be27` message was already written that way, and stays). And the blank-endpoint test now fails
+in the direction it previously did not cover: making `mark_job_failed` never retire a row fails it
+(`attempts` 6, `pending`), alongside the two first-attempt mutants. Its assertion list also grew a
+`calls["n"] == 3`, which is what pins "the loop stopped" rather than merely "the row says failed".
+
+**Gate hygiene.** The final gates for this batch are full logs, not `| tail` summaries:
+`/tmp/gate_ruff.log`, `/tmp/gate_unit.log` (1659 passed, 52 deselected), `/tmp/gate_integration.log`
+(52 passed). Line length is checked repo-wide rather than per-touched-file, because two over-length
+lines in `tests/test_content_delivery.py` got past a per-file check twice in one day.

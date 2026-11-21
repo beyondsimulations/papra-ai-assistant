@@ -1392,6 +1392,11 @@ async def test_the_listener_serves_one_route_and_no_other(store):
     """
     app = build_mcp_app(view_for(store), FakePapra(), ScriptedIndex().reader(), url=PUBLIC_URL)
     assert [getattr(route, "path", None) for route in app.routes] == ["/mcp"]
+    # The type as well as the path, because the path list is blind to the one swap that
+    # matters: `/mcp` served by a `WebSocketRoute` still reads as `["/mcp"]`, and
+    # `HostOriginFirstMiddleware` judges `http` scopes only, so a websocket route is exactly
+    # where that skip stops being harmless.
+    assert [type(route).__name__ for route in app.routes] == ["Route"]
 
 
 async def test_no_search_tool_takes_an_org_list_a_scope_or_a_token(store):

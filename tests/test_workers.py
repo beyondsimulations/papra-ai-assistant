@@ -280,7 +280,16 @@ async def test_a_blank_vision_endpoint_spends_the_ceiling_and_then_stops(store, 
 
     Measured here rather than inferred from the store: the loop is driven with the real
     `run_ocr_job` against a `200 content:"   "` endpoint, with the backoff aged between rounds the
-    way the ceiling tests above do it.
+    way the ceiling tests above do it. The ceiling is the store's default three, which is what
+    this kind gets — `serve` starts the ocr loop without `max_attempts`, unlike the index loop,
+    so `PAPRA_INDEX_MAX_ATTEMPTS` is not the number below.
+
+    What a `failed` row does NOT mean is that something will ask again on its own. It no longer
+    absorbs a fresh ask for the same key — `test_a_terminal_row_does_not_block_a_fresh_enqueue`
+    pins that half — but the document was recorded seen at enqueue time and the sweep skips seen
+    documents, so the only automatic re-ask is Papra reporting different bytes for the document.
+    The recovery for these exact bytes is naming the row, which
+    `test_reset_job_revives_failed_job` pins: `papra-suite jobs --reset JOB_ID`.
     """
     import fitz
 
@@ -299,6 +308,7 @@ async def test_a_blank_vision_endpoint_spends_the_ceiling_and_then_stops(store, 
 
     row = store.get_job(job.id)
     assert row.attempts == 3 and row.status == "failed"
+    assert calls["n"] == 3, "one vision call per attempt, and the loop stopped at the ceiling"
     assert "came back empty" in row.error
     assert papra.content_updates == []
 
