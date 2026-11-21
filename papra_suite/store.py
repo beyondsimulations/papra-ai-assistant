@@ -2515,15 +2515,21 @@ and a listing helper that returned both would be the thing that leaks a token in
           whose index no longer exists is reported rather than re-armed, and drives
           one pass there and then. `cleanup_pending - cleanup_failed` are still
           being retried.
-        * `cleanup_skipped` — intents the cleanup pass voided instead of performing: the index
-          generation moved under the queued id while the pass was running, or a live reference
-          resolved again after the intent was queued. In neither of the two counters above, because
-          the debt was cancelled rather than postponed — usually right, since a destroyed index has
-          nothing left to delete and a restored document must not be deleted. But this is the one
-          state where a delete ends up never performed at all, and `skipped` is terminal: nothing
-          re-arms it and no retry will look at it again. So it is counted rather than left in the
-          log, and a nonzero value beside content that is still searchable is the signal to go read
-          the reasons in the ledger.
+        * `cleanup_skipped` — every intent the cleanup pass voided rather than
+          performed. Several decisions land here (the row is no longer deleted in
+          Papra, the intent names no id, the generation moved under it, Papra reports
+          the document live again, a live reference still resolves), and they are
+          deliberately not enumerated: the reason is a sentence owned by the pass that
+          decided it, and a list like this goes stale the day someone adds a case.
+          `ledger_skip_cleanup` writes exactly one INFO line per voided intent —
+          `cleanup skipped papra=<org>/<doc>: <reason>` — which is where the why
+          lives; the row itself stores no reason. In neither of the two counters above,
+          because the debt was cancelled rather than postponed: usually right, since a
+          destroyed index has nothing left to delete and a restored document must not
+          be deleted. But this is the one state where a delete ends up never performed
+          at all, and `skipped` is terminal — nothing re-arms it and no retry will look
+          at it again. So it is counted rather than left in the log, and a nonzero value
+          beside content that is still searchable is the signal to read those lines.
         * `delivery_blocked` — references the convergence pass has stopped writing to,
           because Papra refused `DELIVERY_MAX_FAILURES` content writes in a row. It counts
           references, not refusals: one refusal is an ordinary bad hour and belongs in the

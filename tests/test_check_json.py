@@ -484,3 +484,56 @@ def test_check_text_output_is_unchanged_by_the_flag(monkeypatch, tmp_path, capsy
     assert "oversized: none seen" in text
     assert "content writer:" in text and "metadata writer:" in text
     assert "{" not in text
+
+
+def _readme_json_samples():
+    """Every fenced ```json block in README, parsed. The README is documentation and a promise."""
+    import pathlib
+    import re
+
+    readme = pathlib.Path(__file__).resolve().parent.parent / "README.md"
+    blocks = re.findall(r"```json\n(.*?)\n```", readme.read_text(), re.S)
+    parsed = []
+    for block in blocks:
+        try:
+            parsed.append(json.loads(block))
+        except json.JSONDecodeError as error:
+            # A sample that does not parse is a wrong sample, not a documentation quibble.
+            raise AssertionError(f"README ships a json block that does not parse: {error}") \
+                from error
+    return parsed
+
+
+def test_the_readme_json_sample_carries_every_group_the_command_emits(monkeypatch, tmp_path):
+    """The documented payload and the real payload must name the same groups.
+
+    README says "Every number in it is the number the text lines print", and a test in this file
+    enforces that for the terminal. The sample itself had no such pin: `content_shrink` and
+    `index_target` were both missing from it while README sent operators to read `content_shrink` in
+    `--json`, so a script written against the documented document was missing two of the thirteen
+    groups. That is the same defect class as a prose claim the code cannot honour, and a comparison
+    fixes it rather than another re-reading of the sentence.
+    """
+    import papra_suite.__main__ as entry
+    from papra_suite.config import load_config
+    from papra_suite.store import Store
+
+    for key, value in BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+
+    sample = [d for d in _readme_json_samples() if "data_dir" in d]
+    assert len(sample) == 1, f"expected exactly one check payload sample, found {len(sample)}"
+
+    config = load_config()
+    store = Store(config.data_dir / "state.db")
+    try:
+        store.migrate()
+        facts = entry._check_facts(store, config)
+    finally:
+        store.close()
+
+    missing = sorted(set(facts) - set(sample[0]))
+    extra = sorted(set(sample[0]) - set(facts))
+    assert not missing, f"README's sample omits: {missing}"
+    assert not extra, f"README's sample documents groups that no longer exist: {extra}"

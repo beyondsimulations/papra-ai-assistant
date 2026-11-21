@@ -133,6 +133,8 @@ papra-suite check --json | jq '{current: .index.indexed_current, empty: .index.e
            "cleanup_failed": 0, "cleanup_skipped": 0},
  "index_unavailable": null,
  "events": {"window_hours": 24, "by_kind": {}},
+ "content_shrink": {"policy": "refuse", "ratio": 0.5, "refusals": 0, "last": null},
+ "index_target": {"base_url": "http://kreuzakt:3000", "from_env": false, "contacted": false},
  "deletions": {"stamp": null, "set_aside": null, "set_aside_stale": false, "marks_counted": null,
                "marks_allowance": null, "gated_until": null, "probe_rereads": 0},
  "oversized": {"count": 0, "since": null, "largest": 0, "evicted": 0, "limit": null,
@@ -146,7 +148,11 @@ papra-suite check --json | jq '{current: .index.indexed_current, empty: .index.e
 Every number in it is the number the text lines print, because both are rendered from **one read** of
 the store and a test rebuilds each line out of the payload — a machine surface that could disagree
 with the terminal would be worse than no machine surface, since the script is the one nobody argues
-with. Three properties are worth knowing before you write against it:
+with. Two sentinels mean the store held something unreadable rather than nothing:
+`content_shrink.refusals` is `-1` when the settings row is not a number, and
+`content_shrink.last` is `{"unparseable": "<the raw row>"}` when it is not JSON. Both read as a
+problem on purpose; neither is ever a `0`. Three properties are worth knowing before you write
+against it:
 
 - **`index: null` is not "zero documents".** A corrupt `index_generation` makes every
   generation-scoped count a guess, so the store refuses to produce one and the payload carries the
@@ -1028,16 +1034,24 @@ not open, because that is the moment this readout is worth something.
   allowance, and drives one cleanup pass there and then. It is documented under
   [Rebuilding the index](#rebuilding-the-index), next to the commands around it.
 - `skipped` inside that same parenthetical is the third cleanup outcome, and the only one that is
-  terminal by design: the cleanup pass decided the queued delete was not ours to perform, because
-  the index generation moved under it or a live reference resolved again. Usually correct — a
-  rebuilt index has nothing left to delete, and a restored document must not be deleted — but it is
-  also the one state where a delete ends up never performed, and no retry will ever revisit the row.
-  `pending` and `failed` both read zero next to a document that is gone from Papra and still in
-  search is the signal to read the reasons: `papra-suite ledger --status` prints the count, and the
-  rows carry their own explanation.
-- `content shrink:` is the gate above, printed whether or not it has refused anything, because during
-  a handover the question is "what would this build do to my text", and a readout that only speaks up
-  after a refusal cannot answer it. `refused` is cumulative across the whole corpus, and `last=` names
+  terminal by design: the cleanup pass decided the queued delete was not ours to perform. Usually
+  correct — a rebuilt index has nothing left to delete, and a restored document must not be deleted —
+  but it is also the one state where a delete ends up never performed, and no retry will ever revisit
+  the row. `pending` and `failed` both reading zero beside a document that is gone from Papra and
+  still in search is the signal to go looking.
+  **The reason is in the log, not in the row:** `index_ledger` stores the state and nothing about why
+  it was reached, so the sentence to grep is `cleanup skipped papra=<org>/<doc>:` at INFO — every
+  voided intent writes exactly one, and its tail names which of the cases it was.
+  `papra-suite ledger --status` prints the count. Making the reason queryable would be a new column,
+  which is a schema change and a decision, not a doc fix.
+- `content shrink:` is the gate above, printed whether or not it has refused anything, so a readout
+  that only spoke up after a refusal is not the only place to look. Read it as **the mode in force in
+  the `settings` table**, which is what a running writer obeys — not as the mode this process would
+  start with. The two differ on purpose and on a fresh data dir: `serve` rewrites those rows from the
+  environment at every start, so before it has ever run,
+  `PAPRA_CONTENT_SHRINK_POLICY=allow papra-suite check` prints `policy=refuse` (measured: the config
+  object reports `allow`, the line reports `refuse`, and the store is the one the writer reads).
+  `refused` is cumulative across the whole corpus, and `last=` names
   the document, the characters held and the characters offered. A non-zero count is either the gate
   saving text or the wrong policy for this corpus — `check` cannot tell you which, and that is the
   point of showing it next to the writer lines rather than in a log nobody reads.

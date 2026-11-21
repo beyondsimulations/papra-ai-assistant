@@ -284,16 +284,19 @@ def _index_line(index, index_unavailable) -> str:
 
     The fields are ordered the way the question is asked — how many references exist, how
     many are indexed in the generation that is current, how many of those Papra has the
-    text for — and they end with the two numbers that say a subsystem is hurt rather than
-    merely behind:
+    text for — and they end with the three numbers that say a subsystem is hurt rather than
+    merely behind (`cleanup-pending`, its `failed` subset, and its `skipped` complement):
 
     * `extraction-empty` is the cheap signal during a backfill. A vision model that fails
       on a page tends to fail by returning nothing, so this one count is the difference
       between "a few odd pages" and "the extractor is wrong for this corpus". It only
       means anything because `deliver_content` writes `EMPTY_EXTRACTION_SHA`.
-    * `cleanup-pending (failed N)` is the debt of upstream deletes still owed, with the
+    * `cleanup-pending (failed N, skipped M)` is the debt of upstream deletes still owed, with the
       part the retries have stopped on called out: a counter that watched only `pending`
-      would fall to zero exactly when automatic retry stops.
+      would fall to zero exactly when automatic retry stops. `skipped` sits outside that debt
+      rather than inside it — the cleanup pass voided those intents instead of postponing them, so
+      no retry will look at them again. `ledger_stats` owns what each state means and where the
+      reasons are written; this renderer owns only the sentence.
     * `protected_name/date/notes` are the fields the bridge has stopped writing because Papra
       holds a value it cannot attribute — a human rename, or a write the ledger never
       recorded. Protection is permanent and carries no provenance, so a corpus-wide lock and
