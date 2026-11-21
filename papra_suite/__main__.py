@@ -764,8 +764,24 @@ def main() -> int:
             print(f"configuration error: {conflict}", file=sys.stderr)
             return 2
 
-        config.data_dir.mkdir(parents=True, exist_ok=True)
-        store = Store(config.data_dir / "state.db")
+        # A store that will not open is answered in the command's own words, at the exit code
+        # README states, instead of a traceback ending in `PRAGMA journal_mode=WAL`. The moment the
+        # readout matters most is the one where the database is hurt, and this command is the gate
+        # `papra-suite check && <next>` is driven through over ssh.
+        #
+        # The catch names two exception classes and nothing else, and deliberately does not include
+        # the store's `ValueError` for a closed or misused database: that one is a bug in this
+        # program, and a bug reported as a configuration refusal is a bug nobody fixes. Note that
+        # this command reaches the store through `Store`, which imports the same errors for its own
+        # reasons: the two places do not share a tuple, so if the store ever starts wrapping driver
+        # errors, wrap them here too or a sick database will start tracing again.
+        try:
+            config.data_dir.mkdir(parents=True, exist_ok=True)
+            store = Store(config.data_dir / "state.db")
+        except (sqlite3.Error, OSError) as error:
+            print(f"check refused: no state store at {config.data_dir / 'state.db'}: {error}",
+                  file=sys.stderr)
+            return 2
         try:
             store.migrate()
             # Read while the store is still open: `check` closes it in a finally,
@@ -774,6 +790,13 @@ def main() -> int:
             # line. One read feeds both output modes, so the text lines and
             # `--json` cannot disagree about the store they just opened.
             facts = _check_facts(store, config)
+        except (sqlite3.Error, OSError) as error:
+            # Migrated far enough to open and not far enough to read: same answer, different verb,
+            # because "could not be opened" would send an operator to look at permissions on a
+            # database that opened fine and then refused a statement.
+            print(f"check refused: the state store at {config.data_dir / 'state.db'} could not be "
+                  f"read: {error}", file=sys.stderr)
+            return 2
         finally:
             store.close()
         if args.json:

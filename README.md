@@ -114,9 +114,11 @@ trust boundary is verified for a specific provider.
 and "the mailbox polls fine but nothing arrives" should not need a second one. An
 empty or fresh store prints `none`; it never fails the check.
 
-**`check --json` is the same readout, for a script.** One JSON document on stdout and nothing else,
-so it can be polled on a timer — which matters because a corpus backfill on this hardware is a
-multi-day extraction, not a coffee break, and "how far along" should be a question a watch loop asks:
+**`check --json` is the same readout, for a script.** While the run gets as far as reading the store,
+one JSON document lands on stdout and nothing else, so it can be polled on a timer — which matters
+because a corpus backfill on this hardware is a multi-day extraction, not a coffee break, and "how far
+along" should be a question a watch loop asks. A refusal prints nothing there; see the exit-code
+contract below.
 
 ```bash
 papra-suite check --json | jq '{current: .index.indexed_current, empty: .index.extraction_empty, mcp: .mcp.state}'
@@ -968,13 +970,28 @@ index target: http://kreuzakt:3000 (default) — not contacted by this command
 mcp: disabled (…), tokens: 3 active, 1 revoked
 ```
 
-**Exit code: 0 or 2, and 2 means the configuration cannot run as written.** Two-writer content or
-metadata handovers, an unparseable URL, and a listener that is `enabled but refused` (a non-loopback
-bind without the permission row, or the enabled flag with no `PAPRA_MCP_URL`) all exit 2, in
-`--json` as well as in the terminal, where the payload is still complete and parseable. Everything the
+**Exit code: 0 when it passes, 2 for a refusal it can name, and nothing else is a contract.**
+Two-writer content or metadata handovers, an unparseable URL, a listener that is `enabled but refused`
+(a non-loopback bind without the permission row, or the enabled flag with no `PAPRA_MCP_URL`), a
+configuration error, and a state store that cannot be opened or read all exit 2. Everything the
 readout merely *reports* — a disabled listener, backlog, stale bindings, refusals counted in a pass —
 exits 0, because `papra-suite check && …` is how this suite is driven over ssh and a chain that fails
 on information stops being usable as a gate.
+
+**A refusal prints to stderr and may leave stdout empty, `--json` included.** When the store will not
+open there is no payload to print: every number in it belongs to that store, and inventing them to keep
+`jq` happy would put fabricated counts in the surface an operator polls on a timer. So `check --json |
+jq` on a refusal gets nothing and must be read for its exit code, not its document; the sentence about
+a complete payload describes a run that got as far as reading. If you want the document only when it
+exists, gate first:
+
+```bash
+papra-suite check --json > check.json || echo "check refused; see stderr" >&2
+```
+
+Anything that is neither — exit 1, or a traceback — is a defect in this suite, not a finding about your
+configuration. A store that is sick is answered with the words `check refused` and the path it could
+not open, because that is the moment this readout is worth something.
 
 - `refs` counts every row the ledger has ever held, deletions and stale bindings included;
   `current` those bound to the live index generation; `delivered` those we last recorded

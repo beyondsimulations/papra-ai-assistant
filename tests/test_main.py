@@ -933,3 +933,118 @@ def test_check_says_which_refusals_the_cap_left_out(monkeypatch, tmp_path, capsy
     out = capsys.readouterr().out
     assert f"oversized: {OVERSIZED_RECORD_LIMIT + 1} seen since" in out
     assert "50" in out
+
+
+def _check_env(monkeypatch, tmp_path, *argv):
+    for key, value in BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["papra-suite", "check", *argv])
+
+
+def test_check_refuses_a_store_that_is_not_a_database(monkeypatch, tmp_path, capsys):
+    """A sick store is a refusal the operator can read, not a stack trace.
+
+    `check` is the gate this suite is driven through, and the moment its readout matters most is the
+    one where the database is hurt. The command used to exit 1 with `sqlite3.DatabaseError` and an
+    empty stdout, which is a correct exit code and a useless report: the traceback names a `PRAGMA`,
+    and the operator has to work out from it that the file is not the database they thought it was.
+
+    Exit 2 is the contract README states — 0 or 2, and 2 means it cannot run as written — and an
+    unopenable store is exactly that. Non-zero either way, so `check && <next>` still stops.
+    """
+    (tmp_path / "state.db").write_text("definitely not a sqlite database\n")
+    _check_env(monkeypatch, tmp_path)
+
+    assert main() == 2
+
+    captured = capsys.readouterr()
+    # A `check refused` here means the narrowness itself broke: the sibling test below pins that a
+    # `TypeError` from the fact-gathering still propagates.
+    assert "check refused" in captured.err, captured.err
+    assert "state.db" in captured.err
+    assert captured.out == "", "empty stdout on a refusal; a partial report is worse than none"
+    assert "Traceback" not in captured.err, "a named refusal, not a stack trace"
+
+
+def test_check_refuses_a_data_dir_that_is_a_file(monkeypatch, tmp_path, capsys):
+    """The same refusal one step earlier: the directory itself cannot be made.
+
+    `mkdir` is inside the guarded step precisely so this OSError is answered in the same words as a
+    database error. It also covers the read-only-mount case, which cannot be staged portably here.
+    """
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("a file where DATA_DIR points\n")
+    for key, value in BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("DATA_DIR", str(blocker / "sub"))
+    monkeypatch.setattr(sys, "argv", ["papra-suite", "check"])
+
+    assert main() == 2
+
+    captured = capsys.readouterr()
+    assert "check refused" in captured.err, captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_check_json_on_a_refusal_prints_nothing_and_exits_two(monkeypatch, tmp_path, capsys):
+    """The `--json` half of the contract, written down because it was contradicted.
+
+    `check --json` promises one parseable document on stdout. On a store it cannot open there is no
+    document to print: the numbers the payload carries are the store's, and synthesising them would
+    put invented counts in the machine surface an operator polls. So the payload is empty and the
+    refusal is on stderr with exit 2, which is the honest shape of "`check --json | jq` gets nothing
+    here", and the sentence in README now says so.
+    """
+    (tmp_path / "state.db").write_text("definitely not a sqlite database\n")
+    _check_env(monkeypatch, tmp_path, "--json")
+
+    assert main() == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "check refused" in captured.err
+
+
+def test_check_does_not_disguise_a_defect_as_a_refusal(monkeypatch, tmp_path):
+    """The catch is narrow on purpose: only a store that will not open is a refusal.
+
+    Without this pin, the tests above would be satisfied by an `except Exception` that also turned a
+    programming error into a tidy exit 2 and a one-line message. That is the failure mode this
+    contract exists to avoid: a crash in `_check_facts` is a bug to fix, not a configuration to
+    correct. A `TypeError` from the fact-gathering must still reach the operator as a traceback.
+    """
+    import papra_suite.__main__ as entry
+
+    _check_env(monkeypatch, tmp_path)
+
+    def broken(store, config):
+        raise TypeError("bad operand")
+
+    monkeypatch.setattr(entry, "_check_facts", broken)
+
+    with pytest.raises(TypeError):
+        main()
+
+
+def test_check_does_not_swallow_a_store_misuse_when_opening(monkeypatch, tmp_path):
+    """The opening guard is narrow too — the pin above only proved the second one.
+
+    Written after a mutant showed it: widening the first `except` to `Exception` left the suite
+    green, because the sibling test reaches `_check_facts`, which lives in the *later* try block.
+    Half the narrowness this contract depends on was untested, and the untested half wraps
+    `Store(...)`.
+
+    `ValueError` is the exception the store raises for its own misuse (a closed or wrong-ordered
+    database), which is a defect here rather than a refusal, so it has to propagate.
+    """
+    _check_env(monkeypatch, tmp_path)
+
+    class Misused:
+        def __init__(self, db_path):
+            raise ValueError("database is closed")
+
+    monkeypatch.setattr(store_module, "Store", Misused)
+
+    with pytest.raises(ValueError):
+        main()
