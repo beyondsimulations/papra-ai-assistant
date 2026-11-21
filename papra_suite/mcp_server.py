@@ -382,8 +382,8 @@ class StoreTokenVerifier:
             return None
         # A token minted in another process reaches this suite for the first time here, so this is
         # where it joins the redaction filter. Without it, a client library that logs the request
-        # URL
-        # — or an operator who turns uvicorn's access log back on — writes the credential to disk.
+        # URL — or an operator who turns uvicorn's access log back on — writes the credential to
+        # disk.
         SECRET_REGISTRY.add(token)
         return AccessToken(
             token=token,
@@ -667,9 +667,8 @@ def _store_state_body(store: Store, context: TokenContext) -> tuple[list, MarksB
         # The size-ceiling record, read the same way the quarantine list and the marks counter are:
         # through the reader's own `get_setting`, with the parsing in one shared function so this
         # number cannot disagree with `papra-suite check`'s line. That is the containment rule for
-        # the request path — new ledger data goes onto the reader's method set, never around
-        # it — and
-        # a settings row read by a read the view already exposes widens no surface at all.
+        # the request path — new ledger data goes onto the reader's method set, never around it —
+        # and a settings row read by a read the view already exposes widens no surface at all.
         record = oversized_seen(store)
         oversized = OversizedField(seen=record.count, seen_since=record.since,
                                    largest=record.largest, limit=record.limit)

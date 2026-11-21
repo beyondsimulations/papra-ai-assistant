@@ -116,8 +116,7 @@ def _entries(document: dict) -> tuple[OversizedDoc, ...] | None:
 
     All-or-nothing on purpose, and the caller drops the whole record on None: a count printed
     beside a listing that failed to parse is two numbers that disagree, and this record has no
-    authority to
-    guess which part of a broken row was meant to be real.
+    authority to guess which part of a broken row was meant to be real.
     """
     entries = []
     for item in document["docs"]:
@@ -218,8 +217,8 @@ def record_oversized_skip(store, *, papra_org_id: str, document_id: str, size: i
     "make it so"). If a pass in `serve` and an operator's `backfill` record a refusal at the same
     instant, one observation can be lost. That is accepted for a capped diagnostic: nothing is
     gated on this record, and fencing it would mean widening the shared settings API for a report.
-    The eviction notice below
-    is the honest counterweight: the record says when it stopped listing all of them.
+    The eviction notice below is the honest counterweight: the record says when it stopped listing
+    all of them.
     """
     org = _clean_id(papra_org_id)
     document = _clean_id(document_id)

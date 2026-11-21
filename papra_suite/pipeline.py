@@ -133,17 +133,16 @@ def metadata_writer_state(delivery: bool, legacy: bool) -> str:
     It is still printed, because the string reports the two flags rather than what they now
     permit: with `legacy_workers` on, the loops are running and the configuration really does
     name two writers, even though the second one refuses its own work. The proof that the state
-    has passed is the actionable queue,
-    read twice a minute apart while the loops are still running:
+    has passed is the actionable queue, read twice a minute apart while the loops are still
+    running:
 
         papra-suite jobs --kind title --drain
 
-    Two quiet readings a minute apart prove the second writer has no work left. It does NOT
-    change this string,
-    which is computed from the two flags and not from the queue: while `legacy_workers` is on
-    the line keeps saying `two writers`, and that is the honest reading — the loops are still
-    running and would claim title work if any existed. The string becomes `index bridge` when
-    the legacy loops are switched off, which is content's handover step, not this one.
+    Two quiet readings a minute apart prove the second writer has no work left. It does NOT change
+    this string, which is computed from the two flags and not from the queue: while
+    `legacy_workers` is on the line keeps saying `two writers`, and that is the honest reading — the
+    loops are still running and would claim title work if any existed. The string becomes `index
+    bridge` when the legacy loops are switched off, which is content's handover step, not this one.
     """
     if delivery and legacy:
         return METADATA_WRITER_BOTH
@@ -504,12 +503,10 @@ async def serve(config, *, stop: asyncio.Event | None = None,
                            interval_s=DEFAULT_VERIFICATION_INTERVAL_S, stop=stop),
         name="verification"))
     # The MCP listener is the one part of this process that answers the network, so it starts only
-    # on
-    # an explicit settings row — the same discipline as both delivery flags. Off, the operator gets
-    # no
-    # listener and no mystery port; on, the listener shares `serve`'s store and clients rather than
-    # opening a second set of credentials behind them, and `resolve_bind` inside it is what keeps it
-    # on loopback.
+    # on an explicit settings row — the same discipline as both delivery flags. Off, the operator
+    # gets no listener and no mystery port; on, the listener shares `serve`'s store and clients
+    # rather than opening a second set of credentials behind them, and `resolve_bind` inside it is
+    # what keeps it on loopback.
     from papra_suite import mcp_server
 
     listener_task = None

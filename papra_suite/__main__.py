@@ -386,9 +386,8 @@ def _mcp_line(mcp: dict) -> str:
     """`mcp: ...` — whether this build would answer the network, and with how many credentials.
 
     The state a reader needs before they look for a token problem: a server that is disabled answers
-    "connection refused", which looks identical from a client to a server that is firewalled,
-    down, or
-    has no tokens. One line distinguishes all four, and prints no label (see `mcp_state_line`).
+    "connection refused", which looks identical from a client to a server that is firewalled, down,
+    or has no tokens. One line distinguishes all four, and prints no label (see `mcp_state_line`).
     Rendered from `mcp_server.mcp_state`, which is also the group `check --json` emits.
     """
     from papra_suite import mcp_server
@@ -497,8 +496,8 @@ def _content_shrink_facts(store) -> dict:
     Read from the settings rows rather than from the config, unlike the writer lines above. Those
     answer "what will this process do when it starts", which is a config question; this answers
     "what has the writer that has been running been refusing to do", which is only in the store.
-    Reading
-    the config here would print the operator's intention while the refusals piled up underneath it.
+    Reading the config here would print the operator's intention while the refusals piled up
+    underneath it.
 
     A counter that is not a number comes back as -1 rather than 0. A hand-edited settings row that
     reads as "no refusals" is the exact thing this group exists to make impossible.
@@ -816,11 +815,10 @@ def main() -> int:
             # The machine surface exists for the corpus backfill: extraction costs minutes a page,
             # so "how far along" is a question worth asking on a timer. Everything that could have
             # made this command print a warning instead of a document already returned non-zero
-            # above, so stdout is one JSON value and nothing else. The
-            # exit code can still be 2, from
-            # a refusal that is inside the document rather than a complaint about it: the payload is
-            # complete and parseable either way, and a script that only reads stdout would otherwise
-            # never learn that the listener it is waiting for will not start.
+            # above, so stdout is one JSON value and nothing else. The exit code can still be
+            # 2, from a refusal that is inside the document rather than a complaint about it: the
+            # payload is complete and parseable either way, and a script that only reads stdout
+            # would otherwise never learn that the listener it is waiting for will not start.
             print(_dump_json(facts))
             return _check_exit_code(facts)
         print(f"config ok; store migrated; data dir: {facts['data_dir']}")

@@ -994,9 +994,9 @@ class DocumentNotFound(ToolError):
     same question of every id in a corpus that has no bucket boundary in it. The second is the
     2026-11-16 spec's own rule for `not_found_or_not_accessible` — *"distinguishing them leaks
     existence across the allow-list boundary"* — and it is why there is no `not-in-scope` class here
-    even though this
-    milestone's plan asked for one: the diagnosis is worth more in the log, where the holding bucket
-    and the token are both named, than in an answer a script can walk. A surface that really needed
+    even though this milestone's plan asked for one: the diagnosis is worth more in the log, where
+    the holding bucket and the token are both named, than in an answer a script can walk. A surface
+    that really needed
     the distinction would need a mint-time credential attribute behind it — a `mcp_tokens` change,
     not a code left lying around with no caller that could hear it.
     """
@@ -1131,8 +1131,8 @@ def _resolve_reference(ctx, store, document_id: str, *, what: str):
         # cannot see a document I can see in papra", and it is not worth handing to the token that
         # asked, so the holding bucket and that token's label go to the log and the answer stays
         # one line that names nothing. Delete this line and the collapse costs the operator the
-        # diagnosis; that is what
-        # `test_the_reason_goes_to_the_log_that_the_answer_may_not_give` is for.
+        # diagnosis; that is what `test_the_reason_goes_to_the_log_that_the_answer_may_not_give`
+        # is for.
         holders = ", ".join(sorted(ref.papra_org_id for ref in live))
         logger.info("mcp: %s refused %s: the id is a live reference in %s, which token %r is not "
                     "granted (%d row(s) for that id at generation %s)", what, document_id, holders,
@@ -1301,10 +1301,9 @@ async def get_document_content(ctx, store, papra, kz, document_id: str, *,
     result to say which. So an outage is `index_unavailable`, and the worse copy stays unread.
 
     `max_chars` is bounded by `MAX_CONTENT_CHARS` and refused outside it rather than clamped, for
-    the reason every other bound here is refused: a caller that asked for 200 000 characters and got
-    20 000
-    believes it got 200 000. `truncated` and `chars_total` together say what was withheld, and
-    `open_document` is where the rest of it lives.
+    the reason every other bound here is refused: a caller that asked for 200 000 characters and
+    got 20 000 believes it got 200 000. `truncated` and `chars_total` together say what was
+    withheld, and `open_document` is where the rest of it lives.
     """
     if (not isinstance(max_chars, int) or isinstance(max_chars, bool)
             or not 1 <= max_chars <= MAX_CONTENT_CHARS):

@@ -1336,10 +1336,8 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
                 pass    # raced: Papra holds our text now, which is the wanted end state
             elif outcome == SKIPPED_SHRINK:
                 # Counted by `deliver_content` itself, in one place, so that a refusal reached by
-                # any of the four callers is in the same number. Charged to neither the repair
-                # budget
-                # nor the reference: nothing was written, and a shorter extraction is not the
-                # document's
+                # either caller is in the same number. Charged to neither the repair budget nor the
+                # reference: nothing was written, and a shorter extraction is not the document's
                 # fault. `deliver_content` has already logged the document and both lengths.
                 pass
         after = (refs[-1].papra_org_id, refs[-1].papra_document_id)
@@ -1562,8 +1560,8 @@ async def run_index_job(kz, store: Store, job: Job, *, papra,
         # `ledger_needs_index` excludes exactly that state. Migration 004 took the queue
         # out of the way — a fresh index job for these bytes is schedulable now — but
         # nothing will ask for one: eligibility is the ledger's decision, and this row
-        # reads as finished. So the recovery is still to name the document by hand, a
-        # named limit rather than a path — see
+        # reads as finished. So the recovery is still to name the document by hand, a named limit
+        # rather than a path — see
         # `test_a_fresh_404_that_outlives_the_attempts_leaves_the_row_stuck`.
         raise IndexFailed(
             f"kreuzakt document {kreuzakt_id} answers 404 for {job.document_id} right "

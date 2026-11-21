@@ -615,8 +615,7 @@ def _report(store: Store, args, result: BackfillResult) -> int:
     if result.skipped_oversized:
         # Named, with the cap and the total on the same line. This is the population the
         # operator can act on — compress it and re-upload — and no dashboard ships yet, so this
-        # command and
-        # `papra-suite check` are the only two places it is written down.
+        # command and `papra-suite check` are the only two places it is written down.
         print(f"  oversized: {result.skipped_oversized} document(s) over "
               f"{result.max_document_bytes} bytes are not enrolled and not indexed "
               f"(largest {result.oversized_largest}). Compress them and re-upload to papra, or "
