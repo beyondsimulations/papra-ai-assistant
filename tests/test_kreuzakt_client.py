@@ -522,6 +522,33 @@ async def test_list_documents_sends_since_in_the_form_the_server_filters_on():
     await client.aclose()
 
 
+async def test_a_padded_since_goes_out_without_the_padding():
+    """A leading space turns the filter into "every document", so it may not reach the wire.
+
+    Measured against the pinned container with a 1235-row index and a cutoff in the future:
+    `since=2030-01-01` returned **0** rows, `since= 2030-01-01` (one leading space) returned
+    **1235** — every row, the same answer the epoch-integer case produces. A trailing space
+    was honoured (0 rows), so the failure is one-sided, which is worse for anyone reasoning
+    about it. `is_document_watermark` strips before it matches, so this value passes the
+    guard; forwarding it unchanged meant the guard named a shape it had not really accepted,
+    and the failure it exists to prevent — an incremental scan reading the whole corpus and
+    concluding nothing changed — arrived through it. The value that was validated is the
+    value that goes out.
+    """
+    from papra_suite.kreuzakt_client import _require_documents_since, is_document_watermark
+
+    assert is_document_watermark(" 2030-01-01") is True     # why the guard let it through
+    assert _require_documents_since(" 2030-01-01 ") == "2030-01-01"
+
+    page = load("kreuzakt_documents_page.json")
+    client, calls = make_client([("/api/documents", ok(page))])
+    await client.list_documents(since=" 2030-01-01")
+    url = calls[0][1]
+    assert "since=2030-01-01" in url
+    assert "%202030-01-01" not in url and "+2030-01-01" not in url
+    await client.aclose()
+
+
 async def test_list_documents_refuses_an_iso_8601_since_that_silently_matches_nothing():
     page = load("kreuzakt_documents_page.json")
     client, _ = make_client([("/api/documents", ok(page))])

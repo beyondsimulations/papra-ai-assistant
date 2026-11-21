@@ -786,6 +786,10 @@ def _require_documents_since(since: str) -> str:
     other means it re-reads everything. The comparison upstream is a lexical string
     comparison against a `YYYY-MM-DD HH:MM:SS` column, so only that shape (or its date
     prefix) is a filter at all.
+
+    Returns the value stripped, because that is the value the check below actually looked at:
+    padding passes it, and a leading space does not filter — measured in
+    `test_a_padded_since_goes_out_without_the_padding`.
     """
     if not is_document_watermark(since):
         raise KreuzaktError(
@@ -796,4 +800,8 @@ def _require_documents_since(since: str) -> str:
             "no rows because the comparison upstream is lexical — so all three can be sent as if "
             "they filtered, and none of them did)"
         )
-    return since
+    # Send what was validated. `is_document_watermark` strips before matching, so padding
+    # passes the check while changing what the server does with it: measured on the pinned
+    # container, a future cutoff answered 0 rows stripped and every row with one leading
+    # space. `test_a_padded_since_goes_out_without_the_padding` pins the difference.
+    return since.strip()
