@@ -232,9 +232,14 @@ def _deliver(config, args, store: Store, papra, kreuzakt) -> int:
         return EXIT_OK
 
     fields = (args.field,) if args.field else None
+    # The epoch travels with the scope it selected. `_walk` must not ask the store what the epoch
+    # is now: the value read here is the only one that describes these rows, and a rebuild in the
+    # gap between choosing the work and starting it would otherwise be relabelled as the run's own
+    # epoch — which is how a destroyed index gets to author a whole corpus of writes.
     return asyncio.run(_walk(store, refs, fields=fields, force=args.force,
                              dry_run=args.dry_run, config=config, papra=papra,
-                             kreuzakt=kreuzakt))
+                             kreuzakt=kreuzakt,
+                             generation=generation))
 
 
 def _refs_in_scope(store: Store, args, generation: int) -> tuple[list, str | None]:
@@ -293,7 +298,7 @@ def _refs_in_scope(store: Store, args, generation: int) -> tuple[list, str | Non
 
 
 async def _walk(store: Store, refs, *, fields, force: bool, dry_run: bool, config,
-                papra, kreuzakt) -> int:
+                papra, kreuzakt, generation: int) -> int:
     """One reference at a time, one line each: the walk is the point of the command.
 
     A reference whose index row will not answer is counted and skipped rather than fatal.
@@ -315,12 +320,13 @@ async def _walk(store: Store, refs, *, fields, force: bool, dry_run: bool, confi
     if own_clients:
         papra = PapraClient(config.papra_base_url, config.papra_api_key)
         kreuzakt = KreuzaktClient(config.kreuzakt_base_url)
-    # The epoch the whole scope was selected against, read again before each write. A rebuild is
-    # another process and `bump_generation` does not ask this walk's permission; when it lands, the
-    # remaining `kz_doc` values are evidence about an index that no longer exists, and continuing
-    # would spend one PATCH per reference on titles read out of a destroyed database. So an epoch
-    # move stops the run the way a closing gate stops it, and the summary says so.
-    scope_generation = store.get_generation()
+    # The epoch this scope was selected under, carried in by the caller rather than re-read here —
+    # see `_deliver`. A rebuild is another process and `bump_generation` does not ask this walk's
+    # permission; when it lands, the remaining `kz_doc` values are evidence about an index that no
+    # longer exists, and continuing would spend one PATCH per reference on titles read out of a
+    # destroyed database. So an epoch move stops the run the way a closing gate stops it, and the
+    # summary says so.
+    scope_generation = generation
     written = 0
     protected = 0
     overrode = 0

@@ -126,7 +126,11 @@ async def _index_one_document(stack: Stack, filename: str = "rechnung-4711.pdf")
     document_id = document["id"]
     await sweep_once(stack.store, stack.papra)
     job = stack.store.claim_next_job("index")
-    assert job is not None and job.document_id == document_id
+    assert job is not None and job.document_id == document_id, (
+        f"the sweep queued something other than the one document this test created, so the "
+        f"suite's own queue leaked into it: wanted {document_id}, got "
+        f"{job.document_id if job else None} — the store is per-test (tmp_path), so this is a "
+        "Papra-side surprise, not a shared ledger")
     outcome = await run_index_job(stack.kreuzakt, stack.store, job, papra=stack.papra,
                                   poll_s=0.5, wait_timeout_s=90)
     stack.store.mark_job_done(job.id)
@@ -153,7 +157,10 @@ async def test_the_keyless_index_title_is_our_upload_name_and_is_never_delivered
     index_document = await stack.kreuzakt.get_document(ref.kreuzakt_id)
     upload_name = synthetic_upload_name(ref.papra_document_id, ref.file_hash)
 
-    assert index_document.original_filename == upload_name
+    assert index_document.original_filename == upload_name, (
+        f"the index answered {index_document.original_filename!r} for the document this test "
+        f"indexed ({ref.kreuzakt_id}); expected the synthetic upload name {upload_name!r} — if "
+        "the correlation picked another queue row, that is the failure to chase, not the name")
     assert is_synthetic_upload_name(index_document.title,
                                     document_id=ref.papra_document_id,
                                     file_hash=ref.file_hash), (
@@ -166,7 +173,8 @@ async def test_the_keyless_index_title_is_our_upload_name_and_is_never_delivered
     name_before = (await stack.papra.get_document(stack.org_id,
                                                   ref.papra_document_id))["name"]
 
-    result = await deliver_metadata(stack.papra, stack.store, ref, index_document)
+    result = await deliver_metadata(stack.papra, stack.store, ref, index_document,
+                                    generation=ref.delivered_generation)
 
     assert result.name_action == "skipped"
     assert all("name" not in body for body in stack.papra.patches), stack.papra.patches
@@ -197,7 +205,8 @@ async def test_the_collision_form_of_our_name_is_refused_too(stack):
                                     file_hash=ref.file_hash)
 
     stack.store.set_setting("index_metadata_delivery", "true")
-    result = await deliver_metadata(stack.papra, stack.store, ref, colliding)
+    result = await deliver_metadata(stack.papra, stack.store, ref, colliding,
+                                    generation=ref.delivered_generation)
 
     assert result.name_action == "skipped"
     assert all("name" not in body for body in stack.papra.patches), stack.papra.patches
@@ -228,7 +237,8 @@ async def test_a_real_title_date_and_note_reach_papra_in_one_metadata_only_patch
                                        file_hash=ref.file_hash)
 
     stack.store.set_setting("index_metadata_delivery", "true")
-    result = await deliver_metadata(stack.papra, stack.store, ref, human)
+    result = await deliver_metadata(stack.papra, stack.store, ref, human,
+                                generation=ref.delivered_generation)
 
     assert (result.name_action, result.date_action, result.notes_action) == \
         ("written", "written", "written")
@@ -248,7 +258,8 @@ async def test_a_real_title_date_and_note_reach_papra_in_one_metadata_only_patch
     # this the pass would PATCH every document on every run and `written_*` would be the only
     # thing keeping a human's edit safe.
     before = list(stack.papra.patches)
-    again = await deliver_metadata(stack.papra, stack.store, fresh, human)
+    again = await deliver_metadata(stack.papra, stack.store, fresh, human,
+                               generation=fresh.delivered_generation)
     assert (again.name_action, again.date_action, again.notes_action) == \
         ("unchanged", "unchanged", "unchanged")
     assert stack.papra.patches == before

@@ -881,7 +881,7 @@ def _result(actions: dict) -> MetadataResult:
 
 
 async def deliver_metadata(papra, store: Store, ref: LedgerRef, kz_doc: KzDocument, *,
-                           generation: int | None = None, fields=None, force: bool = False,
+                           generation: int, fields=None, force: bool = False,
                            dry_run: bool = False) -> MetadataResult:
     """Write Kreuzakt's title, date and note into Papra, unless a human owns the field.
 
@@ -892,12 +892,13 @@ async def deliver_metadata(papra, store: Store, ref: LedgerRef, kz_doc: KzDocume
     its id may now name different bytes. Refusing here is the only place that can be said, and
     the epoch must not be read at the moment of the write, which would always match.
 
-    `None` means "the epoch of the row you handed me", which is correct for a caller whose
-    evidence came from a row already bound to the live generation. Both callers today pass the
-    epoch explicitly — the index job passes the one it read at the start of the job, the CLI walk
-    the one its scope was selected against — because both can be stale underneath. A new caller
-    that fetched `kz_doc` under a generation it did not capture should pass that generation, not
-    `None`; `test_a_recycled_index_id_refuses_on_the_epoch_the_evidence_is_from` is what says why.
+    It is a required keyword rather than a default on purpose. A default would have to be either
+    the live epoch (which always matches, so the fence would report success while measuring
+    nothing) or `ref.delivered_generation` (the row's history, and a row rebound by a rebuild
+    agrees with the rebuild). Either default makes the argument optional in the sense that matters:
+    a caller that fetched under one epoch and wrote under another would compile. Saying the epoch
+    out loud at every call site is the check, and the recycled-id test below in this file is what
+    says why the row is not the answer.
 
     The gate is checked here, in the writer, for the same reason `deliver_content` checks
     its own: the scheduler is not the only door, and a flag that only the loop consults is
@@ -941,30 +942,39 @@ async def deliver_metadata(papra, store: Store, ref: LedgerRef, kz_doc: KzDocume
             f"metadata delivery is off (PAPRA_INDEX_METADATA_DELIVERY), so papra://"
             f"{ref.papra_org_id}/{ref.papra_document_id} was not touched")
 
-    # The epoch fence, before the first read and therefore before any write. `ref` is a snapshot the
-    # caller read earlier — one more moment of staleness — but it is not the authority for this
-    # decision: a row rebound by a later re-index carries the new generation, and stamping old
-    # evidence against it would let a rebuild launder itself. What is compared is the epoch the
-    # caller declares `kz_doc` came from — defaulting to the row's own — against the epoch live now.
-    evidence_generation = ref.delivered_generation if generation is None else generation
-    live_generation = store.get_generation()
-    if live_generation != evidence_generation:
-        raise GenerationSuperseded(
-            f"index generation {evidence_generation} was superseded by {live_generation} before "
-            f"the write: not writing title, date or note read from a destroyed index into "
-            f"papra://{ref.papra_org_id}/{ref.papra_document_id}")
-    # The second question, which the epoch cannot answer: the index may still be the one that exists
-    # and the document may still no longer be ours. A re-index inside the same epoch move, or any
-    # rebind, gives the reference a new id — and `kz_doc` was fetched by the old one. `ref` is
-    # the caller's snapshot, so the live row is read here; `deleted_at` is deliberately not
-    # consulted, because the deleted-document check above owns that question and answers it from
-    # Papra, which is the authority on whether a document is in the trash.
-    live_ref = store.ledger_get(ref.papra_org_id, ref.papra_document_id)
-    if live_ref is None or live_ref.kreuzakt_id != kz_doc.id:
-        raise KreuzaktIdSuperseded(
-            f"papra://{ref.papra_org_id}/{ref.papra_document_id} is no longer bound to index "
-            f"document {kz_doc.id}, so the title, date and note held for this call were read from "
-            f"another document: not writing them")
+    def refuse_stale_evidence(when: str) -> None:
+        """Refuse if this call's evidence no longer describes the reference it would write to.
+
+        Two questions, both answered from the store rather than from `ref`, which is the caller's
+        snapshot and therefore never the authority. They are not redundant and not interchangeable:
+
+        * The epoch answers "does the index this evidence came from still exist", and it is the only
+          check that catches a rebuild landing on a **recycled** id — the same small integer with
+          different content behind it, which is exactly what an id comparison waves through.
+        * The binding answers "is this index document still ours", and it is the only check that
+          catches a move **within** one epoch: a rebind onto a different id without the generation
+          changing leaves the epoch agreeing while `kz_doc` describes another document.
+
+        `deleted_at` is deliberately not consulted here; the deleted-document check below owns that
+        question and answers it from Papra, which is the authority on whether a document is trash.
+        """
+        live_generation = store.get_generation()
+        evidence_generation = generation
+        if live_generation != evidence_generation:
+            raise GenerationSuperseded(
+                f"index generation {evidence_generation} was superseded by {live_generation} "
+                f"{when} the write: not writing title, date or note read from a destroyed index "
+                f"into papra://{ref.papra_org_id}/{ref.papra_document_id}")
+        live_ref = store.ledger_get(ref.papra_org_id, ref.papra_document_id)
+        if live_ref is None or live_ref.kreuzakt_id != kz_doc.id:
+            raise KreuzaktIdSuperseded(
+                f"papra://{ref.papra_org_id}/{ref.papra_document_id} is no longer bound to index "
+                f"document {kz_doc.id}, so the title, date and note held for this call were read "
+                f"from another document: not writing them")
+
+    # Checked before anything is read, so a call that will be refused costs Papra no GET. Then
+    # again below, because the read is an await and an await is a window.
+    refuse_stale_evidence("before")
 
     scope = METADATA_FIELDS if fields is None else tuple(fields)
     unknown = sorted(set(scope) - set(METADATA_FIELDS))
@@ -974,6 +984,16 @@ async def deliver_metadata(papra, store: Store, ref: LedgerRef, kz_doc: KzDocume
             f"{', '.join(METADATA_FIELDS)}")
 
     document = await papra.get_document(ref.papra_org_id, ref.papra_document_id)
+    # The second half of the fence, on the far side of the only await between here and the write.
+    # Without it the checks above measure a state the write will not see: a rebuild or a rebind that
+    # lands during Papra's response passes both of them and still PATCHes.
+    #
+    # What this still is not: exclusion. `update_document` below is an HTTP call that awaits, and
+    # `PapraClient._request` retries 429/5xx after backoff, so the epoch can move after this line,
+    # and even between an attempt and its retry. A rebuild is another process against a WAL
+    # database, so no ordering of local reads can be atomic with its commit. The window is narrowed
+    # to the last-hop latency, and the safe side of what remains is the side that stops.
+    refuse_stale_evidence("during")
     if papra_document_is_deleted(document):
         # The same containment `deliver_content` applies, from the same single definition of
         # "deleted": Papra resurrects a trashed document when a column changes, so a

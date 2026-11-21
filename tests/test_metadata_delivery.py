@@ -376,7 +376,7 @@ async def test_the_metadata_gate_refuses_every_caller_while_the_flag_is_off(stor
     reads_before = fake_papra.get_calls
 
     with pytest.raises(indexing.DeliveryDisabled):
-        await deliver_metadata(fake_papra, store, ref_with(), kz_doc())
+        await deliver_metadata(fake_papra, store, ref_with(), kz_doc(), generation=1)
 
     assert fake_papra.patch_calls == 0
     assert fake_papra.get_calls == reads_before
@@ -385,11 +385,11 @@ async def test_the_metadata_gate_refuses_every_caller_while_the_flag_is_off(stor
 async def test_the_gate_is_read_from_the_store_on_every_call(store, fake_papra):
     """Flipping the setting mid-process moves the writer: the handover has no restart."""
     with pytest.raises(indexing.DeliveryDisabled):
-        await deliver_metadata(fake_papra, store, ref_with(), kz_doc())
+        await deliver_metadata(fake_papra, store, ref_with(), kz_doc(), generation=1)
 
     open_gate(store)
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_doc())).name_action == "written"
+                                  kz_doc(), generation=1)).name_action == "written"
 
 
 async def test_metadata_is_never_written_into_a_document_papra_says_is_deleted(store,
@@ -404,7 +404,7 @@ async def test_metadata_is_never_written_into_a_document_papra_says_is_deleted(s
     fake_papra.document["isDeleted"] = True
 
     with pytest.raises(indexing.IndexFailed):
-        await deliver_metadata(fake_papra, store, ref_with(), kz_doc())
+        await deliver_metadata(fake_papra, store, ref_with(), kz_doc(), generation=1)
 
     assert fake_papra.patch_calls == 0
     assert store.ledger_get(ORG, DOC_ID).written_name is None
@@ -421,13 +421,13 @@ async def test_a_refused_patch_records_nothing_and_leaves_the_field_retriable(st
     fake_papra.raise_on_update = PapraError("PATCH failed: 400 no", 400)
 
     with pytest.raises(PapraError):
-        await deliver_metadata(fake_papra, store, ref_with(), kz_doc())
+        await deliver_metadata(fake_papra, store, ref_with(), kz_doc(), generation=1)
 
     assert store.ledger_get(ORG, DOC_ID).written_name is None
 
     fake_papra.raise_on_update = None
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_doc())).name_action == "written"
+                                  kz_doc(), generation=1)).name_action == "written"
     assert store.ledger_get(ORG, DOC_ID).written_name == "Rechnung 4711"
 
 
@@ -454,7 +454,7 @@ async def test_a_lost_record_after_a_landed_patch_names_the_values_it_lost(store
     caplog.set_level(logging.ERROR, logger="papra_suite.indexing")
 
     with pytest.raises(sqlite3.OperationalError):
-        await deliver_metadata(fake_papra, store, ref_with(), kz_doc())
+        await deliver_metadata(fake_papra, store, ref_with(), kz_doc(), generation=1)
 
     assert fake_papra.patch_calls == 1          # Papra really was written
     assert store.ledger_get(ORG, DOC_ID).written_name is None
@@ -472,7 +472,7 @@ async def test_rename_allowed_when_papra_holds_our_last_name(store, fake_papra):
     ref = ref_seeded(store, written_name="Altes Auto-Title.pdf")
 
     assert (await deliver_metadata(fake_papra, store, ref,
-                                  kz_doc())).name_action == "written"
+                                  kz_doc(), generation=1)).name_action == "written"
     assert store.ledger_get(ORG, DOC_ID).written_name == "Rechnung 4711"
 
 
@@ -485,7 +485,7 @@ async def test_first_rename_allowed_when_papra_still_holds_its_own_original_name
     fake_papra.document["name"] = NAME
 
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_doc())).name_action == "written"
+                                  kz_doc(), generation=1)).name_action == "written"
 
 
 async def test_human_rename_protects_permanently_and_logs_once(store, fake_papra, caplog):
@@ -495,7 +495,8 @@ async def test_human_rename_protects_permanently_and_logs_once(store, fake_papra
 
     for _ in range(3):
         assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                      kz_only(title="Rechnung 4711"))).name_action == \
+                                      kz_only(title="Rechnung 4711"),
+                                          generation=1)).name_action == \
             "protected"
 
     assert fake_papra.patch_calls == 0
@@ -517,7 +518,7 @@ async def test_protection_blocks_the_rename_even_for_a_caller_holding_a_stale_re
     fake_papra.document["name"] = "Von Hand umbenannt"
 
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_only(title="Rechnung 4711"))).name_action == \
+                                  kz_only(title="Rechnung 4711"), generation=1)).name_action == \
             "protected"
     assert fake_papra.patch_calls == 0
 
@@ -539,7 +540,8 @@ async def test_a_stale_written_value_does_not_make_a_human_value_ours(store, fak
     fake_papra.document["name"] = NAME
 
     assert (await deliver_metadata(fake_papra, store, stale,
-                                  kz_only(title="Neuer Titel"))).name_action == "protected"
+                                  kz_only(title="Neuer Titel"),
+                                      generation=1)).name_action == "protected"
     assert fake_papra.patch_calls == 0
     assert store.ledger_get(ORG, DOC_ID).name_protected is True
 
@@ -558,7 +560,8 @@ async def test_the_ledger_row_is_required_rather_than_the_callers_memory(store, 
     seed_papra_document(fake_papra, "doc-gone", name=NAME)
 
     with pytest.raises(indexing.IndexFailed):
-        await deliver_metadata(fake_papra, store, orphan, kz_only(title="Rechnung 4711"))
+        await deliver_metadata(fake_papra, store, orphan, kz_only(title="Rechnung 4711"),
+            generation=1)
 
     assert fake_papra.patch_calls == 0
 
@@ -657,7 +660,8 @@ async def test_a_stale_snapshot_does_not_block_a_field_the_ledger_still_owns(sto
     fake_papra.document["name"] = "Rechnung 4711"
 
     assert (await deliver_metadata(fake_papra, store, stale,
-                                   kz_only(title="Rechnung 4711 Steuer"))).name_action == \
+                                   kz_only(title="Rechnung 4711 Steuer"),
+                                       generation=1)).name_action == \
         "written"
     assert fake_papra.last_patch["name"] == "Rechnung 4711 Steuer"
 
@@ -721,7 +725,8 @@ async def test_clearing_protection_reopens_the_question_without_answering_it(sto
     assert store.ledger_get(ORG, DOC_ID).name_protected is False
 
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_only(title="Rechnung 4711"))).name_action == "protected"
+                                  kz_only(title="Rechnung 4711"),
+                                      generation=1)).name_action == "protected"
     assert fake_papra.patch_calls == 0
     assert store.ledger_get(ORG, DOC_ID).name_protected is True
 
@@ -731,7 +736,7 @@ async def test_synthetic_name_in_papra_is_never_treated_as_ours(store, fake_papr
     fake_papra.document["name"] = UPLOAD_NAME
 
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_only(title="Rechnung 4711"))).name_action == \
+                                  kz_only(title="Rechnung 4711"), generation=1)).name_action == \
             "protected"
     assert fake_papra.patch_calls == 0
 
@@ -740,7 +745,8 @@ async def test_a_rename_that_changes_nothing_asks_for_no_patch(store, fake_papra
     open_gate(store)
     fake_papra.document["name"] = NAME
 
-    result = await deliver_metadata(fake_papra, store, ref_with(), kz_only(title=NAME))
+    result = await deliver_metadata(fake_papra, store, ref_with(), kz_only(title=NAME),
+        generation=1)
 
     assert result.name_action == "unchanged"
     assert fake_papra.patch_calls == 0
@@ -759,7 +765,7 @@ async def test_a_blank_title_is_skipped_and_protects_nothing(store, fake_papra):
     open_gate(store)
 
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_only(title="  "))).name_action == "skipped"
+                                  kz_only(title="  "), generation=1)).name_action == "skipped"
     assert fake_papra.patch_calls == 0
     assert store.ledger_get(ORG, DOC_ID).name_protected is False
 
@@ -789,7 +795,8 @@ async def test_our_upload_name_is_never_delivered_as_a_title(store, fake_papra, 
     open_gate(store)
     fake_papra.document["name"] = NAME          # ours to rename: Papra holds the baseline
 
-    result = await deliver_metadata(fake_papra, store, ref_with(), kz_only(title=title))
+    result = await deliver_metadata(fake_papra, store, ref_with(), kz_only(title=title),
+        generation=1)
 
     assert result.name_action == "skipped"
     assert fake_papra.patch_calls == 0
@@ -805,7 +812,8 @@ async def test_a_title_that_only_shares_a_prefix_with_our_name_is_still_delivere
 
     assert (await deliver_metadata(
         fake_papra, store, ref_with(),
-        kz_doc(title=f"Papra Doc 1 {HASH[:8]} Rechnung 4711"))).name_action == "written"
+        kz_doc(title=f"Papra Doc 1 {HASH[:8]} Rechnung 4711"),
+            generation=1)).name_action == "written"
 
 
 async def test_the_synthetic_title_refusal_says_which_document_it_blocked(store, fake_papra,
@@ -813,7 +821,7 @@ async def test_the_synthetic_title_refusal_says_which_document_it_blocked(store,
     open_gate(store)
     caplog.set_level(logging.INFO, logger="papra_suite.indexing")
 
-    await deliver_metadata(fake_papra, store, ref_with(), kz_doc(title=UPLOAD_NAME))
+    await deliver_metadata(fake_papra, store, ref_with(), kz_doc(title=UPLOAD_NAME), generation=1)
 
     assert any(DOC_ID in record.getMessage() and "upload name" in record.getMessage()
                for record in caplog.records), caplog.text
@@ -824,7 +832,7 @@ async def test_the_refused_title_does_not_stop_the_other_two_fields(store, fake_
     fake_papra.document["name"] = NAME
 
     result = await deliver_metadata(fake_papra, store, ref_with(),
-                                    kz_doc(title=MEASURED_PRETTIFIED_TITLE))
+                                    kz_doc(title=MEASURED_PRETTIFIED_TITLE), generation=1)
 
     assert (result.name_action, result.date_action, result.notes_action) == \
         ("skipped", "written", "written")
@@ -840,7 +848,7 @@ async def test_date_first_write_only_when_papra_date_is_empty(store, fake_papra)
     fake_papra.document["documentDate"] = "2024-05-05T00:00:00.000Z"   # Papra inferred it
 
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_doc())).date_action == "protected"
+                                  kz_doc(), generation=1)).date_action == "protected"
     assert store.ledger_get(ORG, DOC_ID).date_protected is True
 
     # Emptying Papra's column underneath us does not undo it, and that is the rule working
@@ -849,19 +857,19 @@ async def test_date_first_write_only_when_papra_date_is_empty(store, fake_papra)
     # back is the operator's command, which is exactly what the ledger count below proves.
     fake_papra.document["documentDate"] = None
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_doc())).date_action == "protected"
+                                  kz_doc(), generation=1)).date_action == "protected"
 
     assert store.ledger_clear_protection(field="date", org_id=ORG,
                                         document_id=DOC_ID) == 1
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_doc())).date_action == "written"
+                                  kz_doc(), generation=1)).date_action == "written"
 
 
 async def test_blank_model_date_is_skipped_not_protected(store, fake_papra):
     open_gate(store)
 
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_only(document_date=""))).date_action == "skipped"
+                                  kz_only(document_date=""), generation=1)).date_action == "skipped"
     assert fake_papra.patch_calls == 0
     assert store.ledger_get(ORG, DOC_ID).date_protected is False
 
@@ -872,7 +880,7 @@ async def test_dates_are_normalised_before_comparison(store, fake_papra):
 
     result = await deliver_metadata(
         fake_papra, store, ref_seeded(store, written_date="2025-10-01"),
-        kz_only(document_date="2025-10-01"))
+        kz_only(document_date="2025-10-01"), generation=1)
 
     assert result.date_action == "unchanged"
     assert fake_papra.patch_calls == 0
@@ -890,7 +898,7 @@ async def test_a_date_we_wrote_that_papra_stores_as_a_timestamp_is_still_ours(st
 
     result = await deliver_metadata(
         fake_papra, store, ref_seeded(store, written_date="2025-10-01"),
-        kz_only(document_date="2025-10-01"))
+        kz_only(document_date="2025-10-01"), generation=1)
 
     assert result.date_action == "unchanged"
     assert fake_papra.patch_calls == 0
@@ -902,7 +910,7 @@ async def test_a_date_the_human_changed_after_ours_is_protected(store, fake_papr
 
     assert (await deliver_metadata(
         fake_papra, store, ref_seeded(store, written_date="2025-10-01"),
-        kz_only(document_date="2025-10-01"))).date_action == "protected"
+        kz_only(document_date="2025-10-01"), generation=1)).date_action == "protected"
     assert fake_papra.patch_calls == 0
     assert store.ledger_get(ORG, DOC_ID).date_protected is True
 
@@ -913,7 +921,8 @@ async def test_an_unreadable_papra_date_is_protected_and_left_alone(store, fake_
     fake_papra.document["documentDate"] = "irgendwann im Herbst"
 
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_only(document_date="2025-10-01"))).date_action == \
+                                  kz_only(document_date="2025-10-01"),
+                                      generation=1)).date_action == \
             "protected"
     assert fake_papra.patch_calls == 0
 
@@ -927,7 +936,7 @@ async def test_notes_recorded_as_truncated_value_we_actually_wrote(store, fake_p
 
     open_gate(store)
     await deliver_metadata(fake_papra, store, ref_with(),
-                           kz_only(description=long))
+                           kz_only(description=long), generation=1)
 
     written = store.ledger_get(ORG, DOC_ID).written_notes
     assert written == fake_papra.last_patch["notes"]
@@ -941,7 +950,8 @@ async def test_a_note_we_wrote_that_papra_still_holds_needs_no_patch(store, fake
     fake_papra.document["notes"] = NOTE
 
     result = await deliver_metadata(
-        fake_papra, store, ref_seeded(store, written_notes=NOTE), kz_only(description=NOTE))
+        fake_papra, store, ref_seeded(store, written_notes=NOTE), kz_only(description=NOTE),
+            generation=1)
 
     assert result.notes_action == "unchanged"
     assert fake_papra.patch_calls == 0
@@ -953,7 +963,8 @@ async def test_a_note_we_did_not_write_is_protected_on_sight(store, fake_papra):
     fake_papra.document["notes"] = "An die Steuermappe"
 
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_only(description=NOTE))).notes_action == "protected"
+                                  kz_only(description=NOTE),
+                                      generation=1)).notes_action == "protected"
     assert fake_papra.patch_calls == 0
     assert store.ledger_get(ORG, DOC_ID).notes_protected is True
 
@@ -962,7 +973,8 @@ async def test_an_empty_description_is_skipped(store, fake_papra):
     open_gate(store)
 
     assert (await deliver_metadata(fake_papra, store, ref_with(),
-                                  kz_only(description="   "))).notes_action == "skipped"
+                                  kz_only(description="   "),
+                                      generation=1)).notes_action == "skipped"
     assert fake_papra.patch_calls == 0
 
 
@@ -975,7 +987,7 @@ async def test_only_the_fields_that_changed_go_in_the_patch(store, fake_papra):
     fake_papra.document["notes"] = NOTE
 
     await deliver_metadata(fake_papra, store, ref_seeded(store, written_notes=NOTE),
-                           kz_doc())
+                           kz_doc(), generation=1)
 
     assert fake_papra.patch_calls == 1
     assert set(fake_papra.last_patch) == {"name", "documentDate"}
@@ -988,7 +1000,7 @@ async def test_nothing_is_sent_when_no_field_changed(store, fake_papra):
     ref = ref_seeded(store, written_name="Rechnung 4711", written_date="2025-10-01",
                      written_notes=NOTE)
 
-    result = await deliver_metadata(fake_papra, store, ref, kz_doc(description=NOTE))
+    result = await deliver_metadata(fake_papra, store, ref, kz_doc(description=NOTE), generation=1)
 
     assert (result.name_action, result.date_action, result.notes_action) == \
         ("unchanged", "unchanged", "unchanged")
@@ -1013,7 +1025,7 @@ async def test_the_body_on_the_wire_carries_papras_names_and_nothing_else(store,
                          transport=httpx.MockTransport(handler))
     open_gate(store)
     try:
-        await deliver_metadata(WirePapra(client), store, ref_with(), kz_doc())
+        await deliver_metadata(WirePapra(client), store, ref_with(), kz_doc(), generation=1)
     finally:
         await client.aclose()
 
@@ -1031,7 +1043,8 @@ async def test_a_metadata_write_spends_no_content_repair_and_no_delivery_receipt
     """
     open_gate(store)
 
-    await deliver_metadata(fake_papra, store, ref_with(), kz_only(title="Rechnung 4711"))
+    await deliver_metadata(fake_papra, store, ref_with(), kz_only(title="Rechnung 4711"),
+        generation=1)
 
     ref = store.ledger_get(ORG, DOC_ID)
     assert (ref.repair_count, ref.delivered_sha) == (0, None)
@@ -1639,7 +1652,8 @@ async def test_a_superseded_generation_refuses_before_any_read_or_write(store, f
     store.bump_generation()
 
     with pytest.raises(indexing.GenerationSuperseded) as exc:
-        await deliver_metadata(fake_papra, store, ref_with(), kz_only(title="Rechnung 4711"))
+        await deliver_metadata(fake_papra, store, ref_with(), kz_only(title="Rechnung 4711"),
+            generation=1)
 
     assert "superseded" in str(exc.value)
     assert fake_papra.patch_calls == 0
@@ -1787,3 +1801,124 @@ async def test_a_recycled_index_id_refuses_on_the_epoch_the_evidence_is_from(sto
     assert "1 was superseded by 2" in str(exc.value)
     assert fake_papra.patch_calls == 0, "a recycled id delivered another document's title"
     assert store.ledger_get(ORG, DOC_ID).written_name is None
+
+
+class WedgedPapra(MetadataPapra):
+    """Papra's read, with the index moving underneath it.
+
+    The fence wants to sit as late as possible; the Papra GET is the await between the fence and the
+    write, so this is where a rebuild has to be injected to find out whether the fence actually
+    covers the write or only covers the moment before the read.
+    """
+
+    def __init__(self, hook) -> None:
+        super().__init__()
+        self.hook = hook
+        self.reads = 0
+
+    async def get_document(self, org_id, document_id):
+        document = await super().get_document(org_id, document_id)
+        self.reads += 1
+        if self.reads == 1:
+            self.hook()
+        return document
+
+
+async def test_a_rebuild_during_the_papra_read_stops_the_write(store, fake_papra):
+    """The epoch fence has to hold after the awaited read, not merely before it.
+
+    `deliver_metadata` checked the epoch, then awaited Papra's detail endpoint — minutes of nothing
+    on a healthy server, but the await is a window and a rebuild is another process. A check that
+    passes before a long await and is never repeated is a check on the state the write will not see.
+    """
+    open_gate(store)
+    papra = WedgedPapra(store.bump_generation)
+
+    with pytest.raises(indexing.GenerationSuperseded):
+        await deliver_metadata(papra, store, ref_with(), kz_only(title="Rechnung 4711"),
+                              generation=1)
+
+    assert papra.reads == 1, "the read the window is about never happened"
+    assert papra.patch_calls == 0, "a rebuild during the GET still produced a PATCH"
+    assert store.ledger_get(ORG, DOC_ID).written_name is None
+
+
+async def test_a_rebind_during_the_papra_read_stops_the_write(store):
+    """Same window, the other identity question: the binding moved inside the same epoch.
+
+    Nothing about the epoch changed here — this is the case the epoch check cannot see at all, which
+    is why the id comparison is repeated with the epoch comparison rather than only once.
+    """
+    open_gate(store)
+
+    def rebind():
+        store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID, kreuzakt_id=8,
+                                     generation=1)
+
+    papra = WedgedPapra(rebind)
+
+    with pytest.raises(indexing.KreuzaktIdSuperseded):
+        await deliver_metadata(papra, store, ref_with(), kz_only(title="Rechnung 4711"),
+                              generation=1)
+
+    assert papra.patch_calls == 0
+    assert store.ledger_get(ORG, DOC_ID).written_name is None
+
+
+class RebuiltScope(ScriptedIndex):
+    """The index double used by the scope-gap test: it serves whatever id is asked for.
+
+    Handing back `replace(self.document, id=document_id)` is what makes the id comparison useless
+    here, and uselessly is the point: after a rebuild the reference really is bound to the number
+    the caller asks about, and only the epoch distinguishes the old document from the recycled slot.
+    """
+
+
+def test_a_rebuild_between_scope_and_walk_refuses_instead_of_relabeling(
+        store, fake_papra, tmp_path, capsys, monkeypatch):
+    """The walk must carry the epoch its scope was selected under, not acquire a fresh one.
+
+    `run_metadata` selects the references synchronously and only then enters `asyncio.run`, so there
+    is a real gap between "which rows are in scope, under which epoch" and "what epoch does the walk
+    believe". The rebuild is staged in that gap: the scope is chosen under epoch 1, every reference
+    is then rebound onto its own recycled integer under epoch 2, and the walk starts.
+
+    A walk that asks the store "what is the epoch now?" gets 2, which matches its own stale scope
+    and matches every id, so both checks pass and the command PATCHes titles read from a destroyed
+    index into the whole corpus while stamping `written_name` as it goes. Carrying the scope's epoch
+    makes the same run refuse on the first reference and report where it stopped.
+    """
+    from papra_suite.metadata_cli import run_metadata
+
+    open_gate(store)
+    for document_id, kreuzakt_id in (("doc-2", 8), ("doc-3", 9)):
+        seed_reference(store, document_id=document_id, kreuzakt_id=kreuzakt_id)
+        seed_papra_document(fake_papra, document_id, name=NAME)
+
+    original = store.get_generation
+    calls = {"n": 0}
+
+    def rebuild_on_the_walks_first_read():
+        calls["n"] += 1
+        if calls["n"] == 2:
+            # Second read is the walk's own: the scope was selected on the first one.
+            store.bump_generation()
+            new_generation = store.get_generation()
+            for row in store.ledger_delivered_refs(generation=1, limit=100):
+                store.ledger_set_kreuzakt_id(
+                    papra_org_id=row.papra_org_id, papra_document_id=row.papra_document_id,
+                    kreuzakt_id=row.kreuzakt_id, generation=new_generation)
+        return original()
+
+    monkeypatch.setattr(store, "get_generation", rebuild_on_the_walks_first_read)
+
+    code = run_metadata(configuration(tmp_path), cli_args(), store=store, papra=fake_papra,
+                        kreuzakt=ScriptedIndex())
+
+    out = capsys.readouterr().out
+    assert code == 1, out
+    assert "generation changed" in out, out
+    assert fake_papra.patch_calls == 0, \
+        "a rebuilt index was relabelled as the epoch the scope was chosen under"
+    for document_id in (DOC_ID, "doc-2", "doc-3"):
+        assert fake_papra.documents[(ORG, document_id)]["name"] == NAME
