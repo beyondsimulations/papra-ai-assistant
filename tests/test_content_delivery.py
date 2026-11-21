@@ -742,6 +742,55 @@ async def test_a_rebuild_between_the_read_and_the_patch_is_not_written_into_the_
     assert store.ledger_get(ORG, DOC_ID).delivered_sha is None
 
 
+async def test_a_rebuild_under_the_equality_check_records_no_receipt_and_clears_nothing(
+        store, fake_papra, fake_kz, monkeypatch):
+    """The branch that writes nothing can still rewrite the ledger, and the epoch stops it.
+
+    The repair above is fenced by a re-read before the PATCH. This branch has no PATCH to fence
+    and returned early, so it trusted the caller's epoch for its own write — and
+    `ledger_record_delivery` cannot catch it either: its `WHERE delivered_generation = ?` compares
+    the row against the epoch the caller was handed, and a rebuild changes what resolves without
+    rewriting the row, so the row still agrees with an epoch that no longer exists.
+
+    The stamp that lands is then text from a destroyed index whose integer a restore may have
+    reassigned, and `delivery_failures` is zeroed in the same statement because a delivery that
+    arrived clears the refusal history. So the document below has four refusals before the call and,
+    without the epoch check, has none after it — the ceiling that stops us re-writing a record Papra
+    will not take, spent by a comparison that was never made against this document.
+
+    Measured: with the rebuild landing in Papra's read, and the refusal history charged first, this
+    fails on all three assertions before the fix and passes after it.
+    """
+    open_gate(store)
+    indexed(store, fake_kz)                        # bound to this epoch; delivered_sha is NULL
+    fake_papra.document["content"] = KZ_TEXT       # equal to the index's text, so the branch fires
+    ref = store.ledger_get(ORG, DOC_ID)
+    generation = store.get_generation()
+    for _ in range(4):
+        store.ledger_record_delivery_failure(papra_org_id=ORG, papra_document_id=DOC_ID,
+                                             expected_kreuzakt_id=7, generation=generation,
+                                             reason="papra said no")
+    assert store.ledger_get(ORG, DOC_ID).delivery_failures == 4
+
+    ask = fake_papra.get_document
+
+    async def get_then_rebuild(org_id, document_id):
+        result = await ask(org_id, document_id)
+        store.bump_generation()                    # `ledger --reindex-all` lands in this await
+        return result
+
+    monkeypatch.setattr(fake_papra, "get_document", get_then_rebuild)
+
+    with pytest.raises(GenerationSuperseded):
+        await deliver_content(fake_papra, store, ref, kz_doc(), generation=generation)
+
+    after = store.ledger_get(ORG, DOC_ID)
+    assert after.delivered_sha is None, "a receipt was recorded for text from a destroyed index"
+    assert after.delivery_failures == 4, (
+        "a comparison under a dead epoch cleared the refusal history")
+    assert fake_papra.patch_calls == 0
+
+
 async def test_a_rebuild_mid_pass_repairs_nothing_and_invents_no_second_writer(
         store, fake_papra, fake_kz, caplog, monkeypatch):
     """A rebuild landing during a repair pass is neither a repair nor a suspicious writer.

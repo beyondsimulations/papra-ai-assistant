@@ -611,13 +611,33 @@ async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocumen
             # our text there. The column is converged and only the ledger's memory is
             # behind, so record it without a PATCH: rewriting the archive on the strength
             # of a null column is how a flag flip rewrites five hundred documents.
+            #
+            # The epoch is re-read because this write cannot be fenced into correctness by
+            # the store. `ledger_record_delivery` matches the row against the generation it
+            # is handed, and a rebuild changes which generations resolve without rewriting
+            # the row — so the row still agrees with an epoch that no longer exists and the
+            # WHERE admits the stamp. Measured before this re-read, with a rebuild landing in
+            # the Papra read above: outcome `skipped-current`, `delivered_sha` set to the
+            # destroyed index's text, `delivered_at` to that index's own `updated_at`, and
+            # `delivery_failures` 4 -> 0 in the same statement, because a delivery that
+            # arrives clears the refusal history. A comparison against bytes this document
+            # may not hold therefore spent the ceiling that stops us re-writing a record
+            # Papra has refused four times.
+            live_generation = store.get_generation()
+            if live_generation != generation:
+                raise GenerationSuperseded(
+                    f"index generation {generation} was superseded by {live_generation} "
+                    f"before the receipt was recorded: not stamping text read from a "
+                    f"destroyed index onto papra://{ref.papra_org_id}/{ref.papra_document_id}")
             store.ledger_record_delivery(papra_org_id=ref.papra_org_id,
                                          papra_document_id=ref.papra_document_id,
                                          delivered_at=kz_doc.updated_at or "",
                                          delivered_sha=sha, generation=generation)
         return SKIPPED_CURRENT
 
-    # The epoch is read again here, immediately before the only write in this function. Everything
+    # The epoch is read again here, immediately before the PATCH. The equality branch above
+    # re-reads it before its own receipt, so neither branch of this function stamps under an
+    # epoch that a rebuild has retired. Everything
     # above — the caller's Kreuzakt lookup, the Papra read two lines up — happened at an earlier
     # instant, and Kreuzakt document ids are small integers recycled by each rebuild, so a rebuild
     # that landed mid-call means `kz_doc` is text from an index that no longer exists and may now
@@ -1191,9 +1211,10 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
     **The epoch is re-read for every reference.** Read once at the top, the pass would keep
     walking after a rebuild landed mid-page, and the integers in that page belong to the index
     that was destroyed — a restore restarts ids at 1, so the next read is answered about some
-    other document. `deliver_content` fences the repair, so no text is written from such a
-    comparison; what survives the fence is the equality branch's delivery receipt, and a report
-    that counts a dead epoch. So the walk stops and writes one ERROR line naming both epochs.
+    other document. Both writes inside `deliver_content` re-read the epoch too, so a reference
+    already in flight records nothing; what this check adds is that the pass does not go on
+    asking a fresh index about retired integers, and that the report stops counting a dead
+    epoch. So the walk stops and writes one ERROR line naming both epochs.
     A rebuild that lands *between* passes needs none of this: the page query is
     generation-scoped, which is what `test_wrong_generation_row_is_not_repaired` pins.
     """
@@ -1216,10 +1237,11 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
             # pass, because everything between two references is `await`, and a rebuild landing
             # in one of them changes what the integers in this page mean. Kreuzakt ids restart
             # at 1 on a restore, so the next `kz.get_document(ref.kreuzakt_id)` would be
-            # answered by the new index about a different document. The repair is fenced (see
-            # `deliver_content`), but the equality branch needs no fence to do damage: it would
-            # record a delivery receipt for a comparison that was never made against this
-            # document. One local read per reference, against the two network reads below it.
+            # answered by the new index about a different document. Both writes inside
+            # `deliver_content` re-read the epoch, so a reference already in flight records
+            # nothing; what stopping here keeps the rest of the page from being asked of an
+            # index that answers about other bytes, and keeps the report from counting a dead
+            # epoch. One local read per reference, against the two network reads below it.
             live_generation = store.get_generation()
             if live_generation != generation:
                 logger.error(
