@@ -359,10 +359,11 @@ make test-unit        # the offline suite: no Docker, ~30 s
 make stack-up         # scratch Papra + GreenMail + Kreuzakt, images pinned by digest
 make ci               # lint + unit + integration against the running stack
 make test-ci          # CI shape: up -> run everything -> down -v   (DESTRUCTIVE)
+make stack-reset-kreuzakt  # erase Kreuzakt's index volume, then prove it is empty
 make stack-digests    # pinned digests vs what upstream serves now
 ```
 
-Three things about these targets that are worth knowing before you trust one:
+Four things about these targets that are worth knowing before you trust one:
 
 - **`make ci` assumes the stack is already up**, and `make test-integration` never
   brings it up or takes it down. `make test`/`make test-ci` end in `down -v` because
@@ -381,6 +382,21 @@ Three things about these targets that are worth knowing before you trust one:
   against some other project's ruff — and `make install`'s pip does not exist on a
   `uv`-bootstrapped venv, which is why `install-uv` is there. Use a system
   environment with `make lint VENV=`.
+- **Kreuzakt's index only grows, and that has already cost test credibility.** Nothing
+  deletes from `kreuzakt-data`, and one suite run leaves 18 documents behind: measured on
+  the machine this project is developed on, 1,325 rows after two days, all 1,325 of them
+  suite synthetic, with `?q=rechnung` answering `total=1325` — every row matches, because
+  the synthetic PDFs share their body text. Two integration assertions had already been
+  decided by an earlier run's document before `RUN_TOKEN` made each run's marker unique,
+  which `tests/test_live_suite_hygiene.py` keeps true. Disk is not the problem (17 MB);
+  an assertion that asks a non-unique question is. `make stack-reset-kreuzakt` erases the
+  volume and then fails unless the index answers 0 rows — that verification is
+  load-bearing, because `docker compose -p X -f <path> down -v` exits 0 and removes
+  nothing when the `-f` path is not the one recorded in the container's own labels
+  (measured here: this stack has been started from two checkouts, and from the other one
+  the reset reported success and changed nothing). A **production** index wipe is a
+  different operation and needs the generation bump; see
+  `docs/superpowers/runbooks/2026-11-20-next-actions.md`.
 
 Integration tests run a real IMAP server and a real Papra (the LLM is an injected
 stub, so no model container is needed); they are deselected from the default run by

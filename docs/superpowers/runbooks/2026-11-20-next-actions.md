@@ -316,6 +316,47 @@ with the exit code.
 
 ---
 
+## Periodic, on the dev machine only: reset the scratch Kreuzakt index
+
+Nothing deletes from `kreuzakt-data`, so the scratch index only grows. Measured on 2026-11-21: 1,325
+rows after two days of suite runs (18 per run), **all of them suite synthetic**, and
+`GET /api/documents?limit=1` vs `GET /api/search?q=rechnung` agreed that every row matches a generic
+word — the synthetic PDFs share their body text. So any assertion that asks a non-unique question is
+being answered by history. Two integration assertions had already been decided that way before
+`RUN_TOKEN` made each run's marker unique.
+
+```bash
+# From any directory. Takes ~4 s; the stack comes back healthy.
+make stack-reset-kreuzakt
+#   resetting project bridge-stack, compose file /…/docker-compose.test.yml
+#   kreuzakt index rows after reset: 0
+```
+
+Before it, both numbers are worth reading, because they are the reason: `total` from
+`/api/documents?limit=1`, and `total` from a search for one word the fixtures use. Afterwards both
+must be 0, and the target fails if the first is not.
+
+**Why the target verifies instead of trusting its own exit code.** `docker compose -p <project>
+-f <file> down -v` **exits 0 and removes nothing** when `<file>` is not the path recorded in the
+container's labels. Measured here on 2026-11-21: this stack had been started from a second checkout,
+the reset printed nothing, returned 0 in 65 ms, and the volume was still there. The target therefore
+reads the project *and* the compose path off the container (`com.docker.compose.project`,
+`…project.config_files`) and then asks the index how many rows it holds.
+
+**What this is not.** It is not a rebuild and it needs no `ledger --reindex-all` and no fresh
+`state.db`: every integration test builds its own `Store(tmp_path / "state.db")` and there is no
+`state.db` anywhere on this host (searched), so nothing on disk is bound to those Kreuzakt ids. That
+pair of steps belongs to **production**, where the ledger really is bound to the index — a wiped
+production `/data` without a generation bump leaves the ledger pointing at ids that name nothing.
+That is Step 4 of the cutover, with its own procedure.
+
+**Also measured, so a future run does not rediscover it:** `docker compose -p bridge-stack …
+up -d --wait` without a service name tries to start Papra and GreenMail under that project too, and
+GreenMail fails on a port the real stack already holds — leaving two containers in `Created`. The
+target scopes the `up` to `kreuzakt`, which is idempotent (0.6 s when nothing changed).
+
+---
+
 ## If something goes wrong
 
 - **A delivery looks wrong.** `index_content_delivery` off, restart. Text already written stays
