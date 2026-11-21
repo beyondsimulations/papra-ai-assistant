@@ -17,8 +17,17 @@ handed a downgrade it is right to refuse — on the one method that gets redirec
 listener that passes every localhost test and answers no proxied `GET`, which reads like a network
 problem and is not one.
 
-So the redirect is removed rather than corrected: `/mcp/` is presented to the app as `/mcp`. That
-needs no header, no proxy, and no measurement, and it cannot disagree with the public URL.
+That last clause was challenged by a review lane, which reported `POST /mcp/` answered `307` too at
+the base commit `996ada6`. Re-measured there, twice, and it does not reproduce: over a real uvicorn
+socket (with the Host the app expects, since the Host guard answers `421` first) and over
+`httpx.ASGITransport`, GET `/mcp/` and `/mcp//` answered `307` with a `Location`, and POST answered
+`400` with none. The asymmetry is in the routing, not the transport, and `redirect_slashes` may well
+not inspect the method — the point is only that a POST never needed the redirect, which the four-way
+table in `test_no_slash_spelling_emits_a_location` pins directly.
+
+So the redirect is removed rather than corrected: `/mcp/` is presented to the app as `/mcp`, and
+`redirect_slashes` is off so the doubled slash spellings have no redirect left either. That needs no
+header, no proxy, and no measurement, and it cannot disagree with the public URL.
 """
 
 import httpx
@@ -64,14 +73,18 @@ async def test_the_trailing_slash_never_becomes_a_downgrade_redirect(store):
 async def test_both_spellings_of_the_path_answer_alike(store):
     """`/mcp/` is `/mcp`, for every method, and that is the whole rule.
 
-    The statuses matter as much as the absence of a redirect. `POST
-    /mcp/` already reached the handler
-    while `GET /mcp/` was redirected, so switching Starlette's slash
-    redirect off wholesale would have
-    turned a POST that works today into a 404 — a fix that breaks a working path to close a bug on
-    another one. Here both are refused by the auth layer (no bearer
-    token), which is what they should
-    be, and is the same answer `/mcp` gets.
+    The statuses matter as much as the absence of a redirect: both spellings are refused by the auth
+    layer (no bearer token), which is what they should be, and is the same answer `/mcp` gets.
+
+    An earlier version of this comment explained the middleware's existence badly. It said POST
+    `/mcp/` "already reached the handler" while GET `/mcp/` was redirected, so disabling the
+    redirect
+    wholesale would have turned a working POST into a 404. Measured instead: POST answers `400` on
+    `/mcp`, `/mcp/`, `/mcp//` and `/mcp///` in all four combinations of middleware and
+    `redirect_slashes`, so no POST ever travelled through the redirect, and the `400` is the
+    transport's header check, which runs before routing. What the middleware actually carries is GET
+    `/mcp/`: `401` with it, `404` without. The table is in
+    `test_no_slash_spelling_emits_a_location`.
     """
     async with _client(store) as client:
         answers = {}
@@ -158,27 +171,91 @@ async def test_the_middleware_forwards_everything_but_the_path_it_rewrites():
     app = TrailingSlashMiddleware(recorder, path=MCP_PATH)
     headers = [(b"authorization", b"Bearer t"), (b"host", b"127.0.0.1:8765")]
 
-    async def call(path, raw=None, root=""):
-        await app({"type": "http", "method": "POST", "path": path,
-                   "raw_path": raw if raw is not None else path.encode("ascii"),
-                   "query_string": b"session_id=abc&x=1", "root_path": root,
-                   "headers": headers, "scheme": "http", "server": ("127.0.0.1", 8765)},
-                  None, None)
+    async def call(path, raw=None, root="", omit_raw=False):
+        scope = {"type": "http", "method": "POST", "path": path,
+                 "query_string": b"session_id=abc&x=1", "root_path": root,
+                 "headers": headers, "scheme": "http", "server": ("127.0.0.1", 8765)}
+        # `omit_raw` exists because a harness that always fills `raw_path` hides the one case where
+        # the middleware has to decide between rewriting a field and inventing one: an ASGI caller
+        # that never sent `raw_path` must not leave with one it did not send.
+        if not omit_raw:
+            scope["raw_path"] = raw if raw is not None else path.encode("ascii")
+        await app(scope, None, None)
 
     await call("/mcp/")
     await call("/mcp")
     await call("/mcp/extra")
     await call("/elsewhere/")
     await call("/mcp/", raw=b"/prefix/mcp/", root="/prefix")
+    await call("/mcp/", omit_raw=True)
 
-    rewritten, untouched, nested, other, mounted = seen
+    rewritten, untouched, nested, other, mounted, absent = seen
     assert (rewritten["path"], rewritten["raw_path"]) == ("/mcp", b"/mcp")
     assert (untouched["path"], untouched["raw_path"]) == ("/mcp", b"/mcp")
     assert (nested["path"], nested["raw_path"]) == ("/mcp/extra", b"/mcp/extra")
     assert (other["path"], other["raw_path"]) == ("/elsewhere/", b"/elsewhere/")
     # A root-mounted deployment keeps the prefix in `raw_path`: it is not ours to discard.
     assert (mounted["path"], mounted["raw_path"]) == ("/mcp", b"/prefix/mcp/")
+    # And a caller that sent none leaves with none: `path` was rewritten, and inventing a second
+    # spelling of it would put a `raw_path` in the scope that no client ever transmitted.
+    assert absent["path"] == "/mcp", absent
+    assert "raw_path" not in absent, absent
     for scope in seen:
         assert scope["query_string"] == b"session_id=abc&x=1"
         assert scope["headers"] == headers
         assert scope["method"] == "POST"
+
+
+async def test_no_slash_spelling_emits_a_location(store):
+    """`/mcp//` and `/mcp///` too, not just `/mcp/`.
+
+    The middleware rewrites exactly `/mcp/`, so the doubled spellings fell through to the router,
+    which answered them with a `Location` built from the inbound request. Measured on the built app
+    at 894b8bd, redirects not followed:
+
+    ```
+    GET  /mcp:401   /mcp/:401   /mcp//:307(L)   /mcp///:307(L)
+    POST /mcp:400   /mcp/:400   /mcp//:400      /mcp///:400
+    ```
+
+    `(L)` is a `Location` header. Turning Starlette's `redirect_slashes` off turns both `(L)` cells
+    into 404s and leaves no `Location` anywhere on the path space. 404 is the right answer for a
+    spelling that is not the endpoint: this listener is one absolute path on a loopback bind, and a
+    doubled slash is a client that mistyped it.
+
+    The POST row is asserted unchanged on purpose. An old comment here claimed that disabling the
+    redirect "would have turned a POST that works today into a 404"; four configurations (middleware
+    on/off x redirect on/off) answered POST `400` on all four spellings in every one of them, so no
+    POST ever travelled through that redirect. Pinning the row is what stops that claim being
+    re-mistaken for a constraint.
+    """
+    async with _client(store) as client:
+        answers = {}
+        for method in ("GET", "POST"):
+            for path in ("/mcp", "/mcp/", "/mcp//", "/mcp///"):
+                response = await client.request(method, path,
+                                                headers={"accept": "application/json"})
+                answers[(method, path)] = (response.status_code,
+                                           response.headers.get("location"))
+
+    assert all(location is None for _code, location in answers.values()), answers
+    assert answers[("GET", "/mcp")] == (401, None), answers
+    assert answers[("GET", "/mcp/")] == (401, None), answers
+    assert answers[("GET", "/mcp//")][0] == 404, answers
+    assert answers[("GET", "/mcp///")][0] == 404, answers
+    assert [answers[("POST", p)][0] for p in ("/mcp", "/mcp/", "/mcp//", "/mcp///")] == \
+        [400, 400, 400, 400], answers
+
+
+def test_the_router_is_told_not_to_redirect(store):
+    """The switch itself, so an upgrade that rebuilds the router fails here rather than silently.
+
+    `build_mcp_app` gets its app from `MCPServer.streamable_http_app`, so the router is not ours to
+    construct, and not ours to assume either. A future SDK that hands back a fresh router after that
+    line, or a default that flips, would put the `Location` back on the doubled spellings;
+    the behavioural test above would then fail on `/mcp//`, and this one says why.
+    """
+    app = app_for(store)
+
+    assert app.router.redirect_slashes is False
+    assert len(app.routes) == 1, [r.path for r in app.routes]

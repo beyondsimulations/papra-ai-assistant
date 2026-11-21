@@ -963,6 +963,16 @@ def build_mcp_app(store: LedgerReader, papra: PapraReader, kz: KreuzaktReader, *
             papra_base_url=papra_base_url)
 
     app = server.streamable_http_app(transport_security=security, host=host)
+    # Starlette's slash redirect is off, so nothing on this path space can answer with a `Location`
+    # built from the inbound request. The middleware below rewrites only the exact `/mcp/`, and
+    # measured on the built app without this line, `GET /mcp//` and `GET /mcp///` still answered
+    # `307` with `location: http://127.0.0.1:8765/mcp` — the same downgrade, on the spellings the
+    # middleware does not cover. With it: 404, no `Location`, POST unchanged on every spelling.
+    #
+    # The router is the SDK's, since `streamable_http_app` builds it, so this mutates a borrowed
+    # object: `test_the_router_is_told_not_to_redirect` pins the attribute in case a future SDK
+    # hands back a router that does not carry the change.
+    app.router.redirect_slashes = False
     # Outermost, so a request with a Host nobody named is answered before it is authenticated.
     app.add_middleware(HostOriginFirstMiddleware, security=security)
     # Added last, so it runs outermost: the request is canonicalised before the security layer reads
@@ -983,11 +993,29 @@ class TrailingSlashMiddleware:
     The measured failure is total and method-specific: the localhost tests all pass, and the proxied
     `GET` fails.
 
-    Removing the redirect rather than correcting its scheme needs no deployment knowledge at all,
-    and it keeps a redirect off an endpoint whose clients POST stateful JSON-RPC to it. Turning
-    `redirect_slashes` off instead would have been worse: `POST /mcp/` already reached the handler
-    while `GET /mcp/` was redirected, so that switch trades a path that works today for a fix on a
-    path that does not.
+    Removing the redirect instead of correcting its scheme needs no deployment knowledge, and it
+    keeps a redirect off an endpoint whose clients POST stateful JSON-RPC to it.
+
+    **This middleware and `redirect_slashes = False` are a pair; neither is enough alone.** Statuses
+    measured on the built app, unauthenticated, for all four combinations. `307 L` means a
+    `Location` was sent, which is the downgrade:
+
+    ```
+                     /mcp    /mcp/    /mcp//   /mcp///
+    mw,  redirect on  401     401      307 L    307 L     <- until this commit
+    mw,  redirect off 401     401      404      404       <- now
+    none, redirect off 401    404      404      404
+    none, redirect on  401    307 L    307 L    307 L     <- the base commit
+    ```
+
+    So the middleware carries exactly one cell: it is what makes `GET /mcp/` answer at all once the
+    redirect is off. An earlier version of this comment justified the pair the other way round,
+    claiming `POST /mcp/` "already reached the handler" and would 404 without the redirect. That was
+    inferred rather than measured, and it is false: POST answered `400` on all four spellings in all
+    four configurations, so no POST ever travelled through the redirect. The `400` is the
+    transport's own header check, which runs before routing, so it never evidenced a request
+    reaching the protocol handler.
+
 
     **Plain ASGI middleware, not a wrapper around the app object**, so `build_mcp_app` keeps
     returning the `Starlette` application its annotation promises. A wrapper hid `.routes`, which
@@ -1000,9 +1028,9 @@ class TrailingSlashMiddleware:
     answered. `tests/test_mcp_redirect_scheme.py` asserts the forwarding field by field against a
     recording app.
 
-    `raw_path` follows only when it held exactly the path being rewritten, because a deployment
-    mounted under a prefix carries that prefix there, and overwriting it wholesale would discard the
-    mount.
+    `raw_path` follows only when it was present and held exactly the path being rewritten. Absent
+    stays absent — inventing it would hand a consumer a path spelling no client sent — and a mounted
+    deployment carries its prefix there, so overwriting it wholesale would discard the mount.
     """
 
     def __init__(self, app, *, path: str) -> None:
@@ -1013,7 +1041,11 @@ class TrailingSlashMiddleware:
         if scope.get("type") in ("http", "websocket") and scope.get("path") == self.path + "/":
             raw = scope.get("raw_path")
             scope = {**scope, "path": self.path}
-            if raw is None or raw == (self.path + "/").encode("ascii"):
+            # Only a field that was already there is rewritten. `raw_path` is optional in the ASGI
+            # spec, and a caller that omitted it must leave omitting it: writing
+            # `scope["raw_path"] = b"/mcp"` into a scope that never had one would hand a downstream
+            # consumer a second spelling of the path that no client transmitted.
+            if raw == (self.path + "/").encode("ascii"):
                 scope["raw_path"] = self.path.encode("ascii")
         await self.app(scope, receive, send)
 
