@@ -896,8 +896,7 @@ def main() -> int:
     if args.command == "mcp-token":
         # Through the module, as with `metadata` and `ledger`: the dispatch is what makes the
         # documented command reachable, and a `from ... import` here would make a test that swaps
-        # the
-        # module attribute assert about a name nothing calls.
+        # the module attribute assert about a name nothing calls.
         from papra_suite import mcp_tokens
 
         return mcp_tokens.run_mcp_token(config, args)

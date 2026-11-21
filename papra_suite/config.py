@@ -241,8 +241,7 @@ def _non_negative_int_env(env: Mapping[str, str], name: str, default: int) -> in
     `serve` implements it that way and `tests/test_serve.py` pins it (the sweep-disable guard), so
     refusing zero here would delete a supported mode rather than add a safety. Negative values are
     still refused: a negative interval is not "off", it is a sleep that returns immediately, i.e.
-    the
-    sweep running as fast as it can while reading as disabled to whoever typed `-1`.
+    the sweep running as fast as it can while reading as disabled to whoever typed `-1`.
     """
     value = _int_env(env, name, default)
     if value < 0:
@@ -265,9 +264,9 @@ def _positive_float_env(env: Mapping[str, str], name: str, default: float) -> fl
 
     `float("nan") <= 0` is False, so a NaN interval used to load happily and then make every
     comparison against it false: a poller that never sleeps, a timeout that never fires. `inf` is
-    the
-    mirror image — a wait that never ends is indistinguishable from a hung worker from outside. Both
-    are refused here, naming the variable, because they arrive as a plausible-looking env file.
+    the mirror image — a wait that never ends is indistinguishable from a hung worker from
+    outside. Both are refused here, naming the variable, because they arrive as a
+    plausible-looking env file.
     """
     value = _float_env(env, name, default)
     if not math.isfinite(value) or value <= 0:

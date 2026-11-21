@@ -483,8 +483,7 @@ def shrink_policy(store: Store) -> str:
     worker loop, the convergence pass, a webhook-triggered delivery and a CLI one-shot all reach
     this code, and a policy that lives in a call site's arguments is a policy each path can quietly
     differ on. An unrecognised value takes the default rather than the nearest match, because the
-    row is
-    editable with a text editor and `refuse_me` must not be read as `allow`.
+    row is editable with a text editor and `refuse_me` must not be read as `allow`.
     """
     value = (store.get_setting(CONTENT_SHRINK_POLICY_SETTING) or "").strip().lower()
     return value if value in SHRINK_POLICIES else SHRINK_POLICY_REFUSE
@@ -511,8 +510,8 @@ def _same_bytes(current: dict, ref: LedgerRef) -> bool:
     `originalSha256Hash` is what separates the two ways text can get shorter: our extractor produced
     less from the same file (a degraded run — refuse), or the person replaced the file with a
     shorter document (a legitimate change — write). Papra does not have to publish that field, and
-    when it
-    does not, the answer is "same bytes": the absence of a discriminator must not open the gate.
+    when it does not, the answer is "same bytes": the absence of a discriminator must not open the
+    gate.
     """
     published = current.get("originalSha256Hash")
     return not published or published == ref.file_hash
@@ -645,8 +644,7 @@ async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocumen
     # the text read a moment ago from the same document it is about to replace, and Papra keeps no
     # previous version of that column, so a write of materially shorter text is not a change that
     # can be reviewed afterwards — it is the old text gone. A degraded extraction looks exactly like
-    # a
-    # successful delivery from here (200 from Papra, receipt written, document still "indexed"),
+    # a successful delivery from here (200 from Papra, receipt written, document still "indexed"),
     # which is why this is a refusal by default rather than a log line.
     refusal = _shrink_refusal_reason(store, held=papra_content, new=kz_doc.content,
                                      same_bytes=_same_bytes(current, ref))

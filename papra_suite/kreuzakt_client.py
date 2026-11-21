@@ -753,7 +753,6 @@ def is_document_watermark(value: object) -> bool:
     return False
 
 
-
 def _hit_from_row(row: Any) -> KzHit:
     """One search hit, with the fields `KzHit` declares actually present.
 

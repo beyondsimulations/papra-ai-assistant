@@ -258,8 +258,8 @@ def clear_oversized_skip(store, *, papra_org_id: str, document_id: str) -> bool:
 
     False is the ordinary answer — every document that was never refused for size takes this path
     on its way through `enqueue_index_job` — so it must not write, and it does not: an untouched
-    row is
-    the difference between "this enrollment changed the report" and a settings write per document.
+    row is the difference between "this enrollment changed the report" and a settings write per
+    document.
 
     When the last entry leaves, the row is deleted rather than zeroed, and deleted with
     `clear_setting(expected=...)`: a skip recorded between the read above and this write is a

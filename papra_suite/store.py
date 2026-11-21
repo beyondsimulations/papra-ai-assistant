@@ -807,12 +807,10 @@ class Store:
         as a family, and a caller that had to guess the keys would be a caller that could miss one.
 
         Keys only, never values: the rows worth enumerating are the ones whose *values* are
-        sensitive,
-and a listing helper that returned both would be the thing that leaks a token into a log
-        or a
-        support paste. A missing `settings` table is `sqlite3.OperationalError`, which the callers
-        that read without migrating report as "this store has not been migrated" rather than as an
-        empty set of keys.
+        sensitive, and a listing helper that returned both would be the thing that leaks a token
+        into a log or a support paste. A missing `settings` table is `sqlite3.OperationalError`,
+        which the callers that read without migrating report as "this store has not been migrated"
+        rather than as an empty set of keys.
         """
         sql = "SELECT key FROM settings"
         params: tuple[object, ...] = ()
@@ -1749,12 +1747,11 @@ and a listing helper that returned both would be the thing that leaks a token in
     def documents_org_ids(self) -> list[str]:
         """Every bucket this suite has recorded seeing a document in, ledger row or not.
 
-        The pair to `ledger_org_ids`, and the reason both are needed: the population between them is
-        the one Task 7's review found invisible — seen, never enrolled. A listing that came only
-        from
-        the ledger cannot name a bucket whose documents are *all* in that population, so a corpus
-        count would report orphans with no bucket to attribute them to, and `index_status` would
-        answer a scoped token about a bucket it had silently dropped.
+        The pair to `ledger_org_ids`, and the reason both are needed: the population between them
+        is the one Task 7's review found invisible — seen, never enrolled. A listing that came
+        only from the ledger cannot name a bucket whose documents are *all* in that population, so
+        a corpus count would report orphans with no bucket to attribute them to, and
+        `index_status` would answer a scoped token about a bucket it had silently dropped.
         """
         with self._lock:
             rows = self._conn.execute(

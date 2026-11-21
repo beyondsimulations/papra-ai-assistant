@@ -21,8 +21,7 @@ different position.
 **Bind loopback, and say what was refused.** The deployment is `tailscale serve` in front of
 127.0.0.1. A listener that would bind `0.0.0.0` because an environment variable said so turns a
 tailnet-only service into a LAN-visible one; `resolve_bind` refuses that until a settings row says
-the
-operator means it, and names the address it refused.
+the operator means it, and names the address it refused.
 
 **Scoping happens here, at the boundary, not in the tool bodies.** A tool receives a
 `TokenContext` it did not ask for and cannot widen; the privilege decisions — queue depth, the marks
@@ -219,11 +218,10 @@ def _clean_host(value: str, *, name: str) -> str:
 def resolve_bind(config, store: Store | None = None) -> McpBind:
     """Loopback by default; anything else needs a setting as well as the environment.
 
-    `PAPRA_MCP_HOST` names the interface; this says whether naming it is enough. Binding a reachable
-    interface is not a formatting choice — it moves the bearer token from "presented across a
-    private
-    tailnet behind TLS" to "presented to whatever can route to this port" — so the two have to be
-    said separately, and the refusal has to name the address it refused.
+    `PAPRA_MCP_HOST` names the interface; this says whether naming it is enough. Binding a
+    reachable interface is not a formatting choice — it moves the bearer token from "presented
+    across a private tailnet behind TLS" to "presented to whatever can route to this port" — so
+    the two have to be said separately, and the refusal has to name the address it refused.
     """
     raw = getattr(config, "mcp_host", "") or DEFAULT_MCP_HOST
     host = _clean_host(raw, name="PAPRA_MCP_HOST")
@@ -337,19 +335,17 @@ class StoreTokenVerifier:
     The SDK requires `client_id` and `scopes` on the token it gets back; returning a bare
     `AccessToken(token=...)` raises inside `verify_token`, which makes the *correct* credential
     answer 500 while every wrong one looks fine. So both are filled, and the scope list is the
-    constant
-    `SCOPE_READ` rather than something derived from the buckets: bucket scope travels in `claims`,
-    because it is ours and not an OAuth scope.
+    constant `SCOPE_READ` rather than something derived from the buckets: bucket scope travels in
+    `claims`, because it is ours and not an OAuth scope.
 
     The plaintext lives in this object for the lifetime of one request and is never logged by us.
 
-    It is also **the only place in the request path that writes anything**, and that is a boundary,
-    not an accident: the stamp of "this credential just authenticated" goes through
+    It is also **the only place in the request path that writes anything**, and that is a
+    boundary, not an accident: the stamp of "this credential just authenticated" goes through
     `mcp_tokens.stamp_token_use` on its own short-lived connection, behind a 60 s per-token
     throttle, and this object is never handed to a tool. The store it reads is a `LedgerReader`
-    under
-    `PRAGMA query_only=ON`, so a mutable `Store` here is a construction error — which is the point:
-    the write is allowed for one settings key, by one object, and nowhere else.
+    under `PRAGMA query_only=ON`, so a mutable `Store` here is a construction error — which is the
+    point: the write is allowed for one settings key, by one object, and nowhere else.
     """
 
     def __init__(self, store: LedgerReader) -> None:
@@ -458,13 +454,11 @@ class BucketStatus(BaseModel):
     what notices.
 
     `unledgered` and `delivery_blocked` are the two that were invisible before this task. The
-    first is
-    documents this suite saw and the ledger never held — the population the sweep skips by name, so
-    `refs` and `current` can both look healthy on a corpus with a chunk permanently outside the
-    index.
-    The second is documents Papra has refused five content writes in a row: they will never become
-    searchable on their own, and until now the only place that said so was a log line every six
-    hours.
+    first is documents this suite saw and the ledger never held — the population the sweep skips
+    by name, so `refs` and `current` can both look healthy on a corpus with a chunk permanently
+    outside the index. The second is documents Papra has refused five content writes in a row:
+    they will never become searchable on their own, and until now the only place that said so was
+    a log line every six hours.
     """
 
     org_id: str
@@ -494,12 +488,11 @@ class OversizedField(BaseModel):
     row and none of the bucket counts above can describe it. Until this field existed the population
     was invisible to an agent, which is the same invisibility the whole bridge was built to remove.
 
-    Three numbers, because that is all an agent can use: how many refusals the passes recorded, the
-    largest size among them, and the ceiling that refused them — plus when the record began,
-    which is
-    what makes the count a report rather than a census ("seen since", not "your corpus has"). No
-    document ids: the listing in the record is capped and is for the operator, who reads it in
-    `papra-suite check` or `papra-suite backfill --dry-run`.
+    Three numbers, because that is all an agent can use: how many refusals the passes recorded,
+    the largest size among them, and the ceiling that refused them — plus when the record began,
+    which is what makes the count a report rather than a census ("seen since", not "your corpus
+    has"). No document ids: the listing in the record is capped and is for the operator, who reads
+    it in `papra-suite check` or `papra-suite backfill --dry-run`.
 
     `limit` is `None` when nothing has been refused: no ceiling has been applied to anything this
     store saw, and `0` would say the opposite.
@@ -632,12 +625,11 @@ def _store_state(store: Store, context: TokenContext) -> tuple[list, MarksBrake 
                                                                OversizedField | None]:
     """Every store read this tool performs, in one blocking function, off the event loop.
 
-    These are correlated `NOT EXISTS` scans over `documents`/`index_ledger` against a single-writer
-    connection with a 5 s busy timeout, and this listener shares `serve`'s loop with the pollers,
-    the OCR workers and the sweep. Run inline, one `index_status` call stalls the entire pipeline
-    behind
-    a delivery write; `asyncio.to_thread` is what `mail.py` and `pipeline.py` already do about
-    blocking work on this loop.
+    These are correlated `NOT EXISTS` scans over `documents`/`index_ledger` against a
+    single-writer connection with a 5 s busy timeout, and this listener shares `serve`'s loop with
+    the pollers, the OCR workers and the sweep. Run inline, one `index_status` call stalls the
+    entire pipeline behind a delivery write; `asyncio.to_thread` is what `mail.py` and
+    `pipeline.py` already do about blocking work on this loop.
     """
     try:
         return _store_state_body(store, context)
@@ -853,9 +845,8 @@ def build_mcp_app(store: LedgerReader, papra: PapraReader, kz: KreuzaktReader, *
         `stale` above zero means work is queued or owed, which is a different answer from "this
         document is not in your archive", and the two must not be conflated by whoever reads it.
         `unledgered` above zero means documents that no pass will ever find, and is the number
-    `papra-suite ledger --reindex-all` exists to bring down. A missing `queue` means the token
-        is
-        scoped to buckets, not that the queue is empty.
+        `papra-suite ledger --reindex-all` exists to bring down. A missing `queue` means the token
+        is scoped to buckets, not that the queue is empty.
         """
         principal = require_principal(ctx.request_context.request)
         return await index_status_for(store, kz, principal)

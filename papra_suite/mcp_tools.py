@@ -134,8 +134,6 @@ class InvalidRequest(ToolError):
         super().__init__(f"invalid-request: {reason}")
 
 
-
-
 # --- what an agent receives -------------------------------------------------------------------
 
 
@@ -460,7 +458,6 @@ def _item(hit: KzHit, ref, live: dict | None) -> SearchItem:
     )
 
 
-
 #: Sentinel for "Papra did not answer", distinct from "Papra answered and there is nothing there".
 #: Both mean *do not show it*; keeping them apart is what lets `dropped_lookup_error` count the
 #: failures and only the failures.
@@ -664,10 +661,9 @@ def page_rows_for(scan_rows: int) -> int:
 
     An allowance with no divisor at or above the floor does not divide: 101 is prime, and 997 after
     nine 100-row pages still leaves 97 rows that no further page can spend. Both take a full page
-    and
-    stop before exceeding the ceiling, and `Sweep.reasons` names the remainder rather than claiming
-    the budget ran out. The floor of 25 is what keeps a pathological config from turning a scan into
-    a hundred-and-one one-row requests.
+    and stop before exceeding the ceiling, and `Sweep.reasons` names the remainder rather than
+    claiming the budget ran out. The floor of 25 is what keeps a pathological config from turning a
+    scan into a hundred-and-one one-row requests.
     """
     if scan_rows <= KREUZAKT_PAGE_ROWS:
         return scan_rows                    # one page, and the ceiling is the whole allowance
@@ -1043,11 +1039,11 @@ class ContentResult(BaseModel):
 
     `chars_total` is the length of the **sanitised** text this tool could have returned, so
     `chars_total - len(body)` is exactly what was withheld and `chars_total` never counts a
-    character
-    the caller was never offered. `truncated` is the plan's flag; the spec's `chars_omitted` is
-    derivable from these two and is not carried twice. `sanitized` says whether the character rule
-    changed anything, so "this document contains no control or format characters" is a fact the
-    caller can read rather than an assumption about a tool it cannot see inside.
+    character the caller was never offered. `truncated` is the plan's flag; the spec's
+    `chars_omitted` is derivable from these two and is not carried twice. `sanitized` says whether
+    the character rule changed anything, so "this document contains no control or format
+    characters" is a fact the caller can read rather than an assumption about a tool it cannot see
+    inside.
 
     `text` is the whole message: the untrusted-content wrapper is part of the text an agent reads,
     and an agent that receives the field receives the label with it.

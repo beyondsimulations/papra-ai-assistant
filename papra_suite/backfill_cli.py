@@ -21,17 +21,16 @@ hand this walk.
 
 **Enrolling obeys the intake ordering, because it is the same call.** `enqueue_index_job` writes
 the ledger reference *before* the job becomes visible, then the index job (and the legacy `ocr`
-job while content delivery is off), then the seen record last. A queued job with no row behind it
-is work no
-sweep, rebuild or later backfill can see — the document would be enqueued once and stay invisible
-forever — so this command does not implement its own enqueue.
+job while content delivery is off), then the seen record last. A queued job with no row behind it is
+work no sweep, rebuild or later backfill can see — the document would be enqueued once and stay
+invisible forever — so this command does not implement its own enqueue.
 
 **A remainder is printed, never implied.** `--limit 5` over 12 candidates prints `7 remaining`, and
 the walk keeps listing after the cap so that number is measured rather than guessed. Stopping at the
 cap would leave the rest unknown, and an unknown remainder printed as silence is how a half-enrolled
 corpus reads as a finished one. Non-PDFs, Papra's trash and documents over the size limit are
-counted
-and named in their own buckets: they are not remaining work, and they are not a failure either.
+counted and named in their own buckets: they are not remaining work, and they are not a failure
+either.
 
 **Enqueuing is the whole extent of it.** No Papra write, no Kreuzakt call: the work is done by the
 worker that claims the row, under the generation fence. That is also what makes it safe to run while
