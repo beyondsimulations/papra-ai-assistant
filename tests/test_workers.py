@@ -268,6 +268,41 @@ async def test_an_empty_transcription_is_refused_rather_than_written(store, conf
     assert papra.content_updates == []            # nothing was written back
 
 
+async def test_a_blank_vision_endpoint_spends_the_ceiling_and_then_stops(store, config):
+    """The refusal is a retry, and it ends in a row an operator can see.
+
+    Two directions a later edit could get wrong, and the row answers them differently. If this
+    `ValueError` were ever classified permanent the way a 4xx is, a vision endpoint that blanks
+    one response under load would retire the document's OCR on the first attempt; and if the
+    ceiling went unenforced for it, a permanently blank endpoint would re-run forever and
+    `papra-suite jobs --status` would never show the breakage. So: three attempts at the default
+    ceiling, then `failed`, with the refusal text in `error` and Papra's text untouched throughout.
+
+    Measured here rather than inferred from the store: the loop is driven with the real
+    `run_ocr_job` against a `200 content:"   "` endpoint, with the backoff aged between rounds the
+    way the ceiling tests above do it.
+    """
+    import fitz
+
+    pdf = fitz.open()
+    pdf.new_page()
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+    papra = StubPapra(pdf_bytes)
+    llm, calls = make_llm(["   "])
+    job = make_job(store)
+
+    async def handler(job):
+        return await run_ocr_job(papra, llm, job, config=config, store=store)
+
+    await _run_the_loop_until_it_gives_up(store, job.id, "ocr", handler, 6)
+
+    row = store.get_job(job.id)
+    assert row.attempts == 3 and row.status == "failed"
+    assert "came back empty" in row.error
+    assert papra.content_updates == []
+
+
 async def test_a_skipped_ocr_job_leaves_no_title_job_behind(store, config):
     """Why the refusal returns `None` and not `""`.
 
