@@ -1246,8 +1246,13 @@ def test_a_voided_cleanup_intent_is_counted_rather_than_lost(store):
     A cancelled upstream delete is not a postponed one: nothing re-arms the row, and the due-queue
     hides it, so no retry will ever look at it again. That makes it the one cleanup state where the
     text of a deleted document can stay searchable indefinitely while both `cleanup_pending` and
-    `cleanup_failed` read zero — precisely the silence that let a mistamped generation hide. So the
-    three cleanup counters are a partition of the intents, and this test is the partition's proof.
+    `cleanup_failed` read zero — precisely the silence that let a mistamped generation hide.
+
+    Not a partition, though: `cleanup_pending` counts `pending` and `failed` together, so
+    `cleanup_failed` is a subset of it and the three numbers sum past the number of intents (this
+    test's own `(2, 1, 1)` comes from three rows). What `cleanup_skipped` adds is the population
+    neither of the other two can see, because `pending` excludes `skipped` on purpose — and the
+    numbers below are written in that relation, not as a sum.
     """
     generation = store.get_generation()
     for document_id in ("doc-pending", "doc-failed", "doc-voided"):

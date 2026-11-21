@@ -625,6 +625,15 @@ async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocumen
     # name other bytes. The receipt write below is fenced by generation and would be refused; that
     # ordering is the dangerous one, because Papra would hold our text under Papra's own extraction
     # flag with no ledger row saying we put it there — indistinguishable from a second writer.
+    #
+    # What this is not, either: exclusion. Nothing awaits between these two lines, so no other
+    # coroutine of THIS process can slip in, but a rebuild is another process writing a WAL
+    # database (`Store` opens with `check_same_thread=False` and `journal_mode=WAL`), and no
+    # ordering of local reads is atomic with another process's commit. `update_content` below then
+    # awaits, and `PapraClient._request` retries 429/5xx after backoff, so the epoch can still move
+    # after this check — and the PATCH's own outcome is something no local read can see. The window
+    # narrows to one write's latency; what makes the remainder survivable is that a transcription is
+    # reproducible, so the side that stops is never the side that loses text.
     live_generation = store.get_generation()
     if live_generation != generation:
         raise GenerationSuperseded(
@@ -2301,6 +2310,12 @@ async def _apply_mark(store: Store, kz, ref: LedgerRef) -> str:
         # The last live reference of the current generation. Ask the index whether the
         # document is even still there before booking the debt: if it is gone, the intent
         # would fail five times against a 404 and land in `failed`, which reads as an outage.
+        #
+        # Narrowed, not closed: this await is a window. A rebuild that lands while it is open
+        # queues an id read from the destroyed index, stamped with the generation this pass marked
+        # against, and `run_cleanup`'s own fence then refuses it and files the row as terminal
+        # `skipped`. That is the survivable end — nothing is destroyed, and `cleanup_skipped` counts
+        # it — so the fix for the remainder lives in the cleanup fence, not in moving this read.
         gone = await _index_lacks_document(kz, kreuzakt_id)
         store.ledger_queue_cleanup(papra_org_id=ref.papra_org_id,
                                    papra_document_id=ref.papra_document_id,

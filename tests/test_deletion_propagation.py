@@ -1127,15 +1127,20 @@ async def test_the_candidate_walk_pages_the_ledger_and_not_only_the_listing(stor
     of five, mark the two it had seen, and leave the bucket looking reconciled — an inference from
     absence built on half a read.
 
-    The spy is what turns the passing count into a statement about the cursor, and it is
-    load-bearing rather than decorative. Five rows under `MAX_DELETIONS_PER_PASS = 20` is inside one
-    page, so a walk that stopped after page 1 would still mark all five and pass every count
-    assertion here — and that is exactly how the suite behaved before this test existed: disabling
-    the cursor in `ledger_org_refs` left this test green until the bounded loop in the store's own
-    keyset test failed and a second, unbounded walk hit `pytest-timeout`. The cursors handed to the
-    store are the observable that says the walk asked for the page after the last key it held, which
-    is the behaviour a later change to the page size or the cap could otherwise make this test stop
-    exercising while it stayed green.
+    The spy is what turns the passing count into a statement about the cursor, and the cursor is the
+    only thing that distinguishes covering the bucket from walking it twice. Two mutations, both
+    run against this test:
+
+    - `after = None`, the cursor never advances: fails, after two minutes of re-reading one page.
+    - `after = page[0]`, advancing to the page's first key rather than its last: fails in 0.19 s,
+      and only on the cursor list below. That is the quiet one — it still marks all five and still
+      empties the bucket, so every count passes while the walk has actually read three overlapping
+      pages instead of two disjoint ones.
+
+    `VERIFY_PAGE_SIZE` is patched to 2 above, so five rows are three pages. An earlier version of
+    this paragraph said they were "inside one page" and that a walk stopping after page 1 would pass
+    every count here; that was reasoned from the per-pass cap instead of read off this test's own
+    monkeypatch, and stopping after page 1 fails `refs_marked` outright.
     """
     monkeypatch.setattr(indexing, "VERIFY_PAGE_SIZE", 2)
     ids = seed_deleted_in_papra(store, papra, count=5)

@@ -101,7 +101,16 @@ def indexed(store, fake_kz, *, content: str = KZ_TEXT, kreuzakt_id: int = 7,
     Both halves, always, because the pass reads both sides: a seeded ledger row whose
     Kreuzakt id nothing serves is a lookup error, not a document, and a test that
     forgot to script the index would be testing the failure path by accident.
+
+    The type check is what makes that sentence true. `fake_kz` is a fixture, so a test that
+    references it without declaring it as a parameter gets the fixture *function*, and
+    `fake_kz.document = …` silently sets an attribute on that function: the index stays empty,
+    the ledger row stays bound, and the test reads back its own fiction. Measured here — one test
+    did exactly that and passed. A commit in this range claimed this assertion existed; it did not.
     """
+    assert isinstance(fake_kz, FakeKreuzakt), (
+        f"indexed() got {fake_kz!r}, not a FakeKreuzakt instance: declare `fake_kz` as a test "
+        f"parameter, or the assignment below scripts nothing")
     fake_kz.document = kz_doc(content=content, doc_id=kreuzakt_id)
     seed_ref(store, kreuzakt_id=kreuzakt_id, delivered_sha=delivered_sha)
 
@@ -587,11 +596,18 @@ async def test_an_unusable_ratio_in_the_settings_row_falls_back_to_refusing(
     """A hand-edited settings row is a supported interface, and it must fail toward keeping text.
 
     Both ways of being unusable matter, and they are different paths: a value that will not parse,
-    and a number that parses and is not a fraction. `3` is the dangerous one — loaded as written it
-    demands that a replacement hold three times the text already there, which refuses every delivery
-    including the first onto a blank column — and `0` turns the gate off while the readout still
-    prints `policy=refuse`. `load_config` refuses both at startup; the writer cannot rely on that,
-    because the settings table is the documented interface and any row in it is editable.
+    and a number that parses and is not a fraction. `3` is the dangerous one: loaded as written it
+    demands that a replacement hold three times the text already there, so every write over a
+    non-empty column is refused — and `0` turns the gate off entirely while the readout still prints
+    `policy=refuse`. `load_config` refuses both at startup; the writer cannot rely on that, because
+    the settings table is the documented interface and any row in it is editable.
+
+    The blank column is the exception, and deliberately so: the nothing-to-lose guard runs
+    ahead of the threshold, so even ratio `3` fills an empty column. Checked directly:
+    `_shrink_refusal_reason(held='', new='short')` is `None` at ratio 3, while a held
+    column of 1 000 characters is refused. An earlier version of this paragraph said `3`
+    refused "every delivery including the first onto a blank column" — false, and the wrong
+    ambition too: a gate that would not fill an empty column never delivers anything.
     """
     shrink_store(store, fake_kz, fake_papra, held=FULL_TEXT, ratio=ratio)
 
@@ -691,7 +707,7 @@ async def test_an_empty_column_is_still_fillable(store, fake_kz, fake_papra):
 
 
 async def test_a_rebuild_between_the_read_and_the_patch_is_not_written_into_the_record(
-        store, fake_papra, monkeypatch):
+        store, fake_papra, fake_kz, monkeypatch):
     """The epoch is read again immediately before the write, for the same reason as the flag.
 
     Kreuzakt ids are small integers in an index that gets rebuilt, so text read a moment ago can
@@ -1147,9 +1163,19 @@ async def test_the_borrowed_convergence_still_earns_a_receipt(store, fake_papra,
 
     It is pinned on `deliver_content` and not on the pass that walks it, because the writer is
     the shared boundary both live callers reach with the same state: the index job's closing
-    write and the convergence pass. Replacing the enclosing condition with `if False` fails here
-    on both halves of the claim — the call answers `delivered` for text the record already held,
-    and Papra is PATCHed with it.
+    write and the convergence pass.
+
+    Two nested conditions, so two mutants, and each is caught differently — measured, not reasoned:
+
+    - disable the inner `if ref.delivered_sha != sha`: the outcome stays `skipped-current`, so the
+      call passes the first assertion and fails lower down, on the receipt SHA.
+    - disable the outer `if sha == sha_of(papra_content)`: the outcome becomes `delivered`, so it
+      fails at the first assertion and takes the sibling test with it.
+
+    No single mutation shows both halves; an earlier version of this paragraph claimed one did. What
+    the receipt assertion itself pins is the stamp the write was made under — a fact about
+    `ledger_record_delivery`, not a fence: the row cannot disagree with the `generation` passed in
+    above. The fence is the rebuild test's job, and it has its own tests.
     """
     open_gate(store)
     indexed(store, fake_kz)                     # bound; delivered_sha is NULL
