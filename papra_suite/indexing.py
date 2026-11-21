@@ -575,11 +575,12 @@ async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocumen
     if "content" not in current:
         # "Papra did not tell me" is not "Papra holds nothing". Read as an empty column this opens
         # the shrink gate (`if not held.strip()` below means nothing to lose) and every diverged
-        # reference would then be "repaired" by overwriting text nobody read — with a receipt and a
-        # green `repaired` counter. Measured on the pinned container: `GET …/documents/{id}` always
-        # answers with `content` as a string, `''` before extraction, while the list endpoint omits
-        # the key entirely. So this is a future-shape guard, and the direction it fails in is the
-        # one that cannot be undone: retryable, because the next Papra build may answer again.
+        # reference would then be "repaired" by overwriting text nobody read — with a receipt
+        # and a green `repaired` counter. Measured on the pinned container: `GET
+        # …/documents/{id}` always answers with `content` as a string, `''` before extraction,
+        # while the list endpoint omits the key entirely. So this is a future-shape guard, and
+        # the direction it fails in is the one that cannot be undone: retryable, because the
+        # next Papra build may answer again.
         raise IndexFailed(
             f"papra did not answer with a text column for {ref.papra_document_id}: the record has "
             f"no content field, and an unreadable column is not an empty one")
@@ -1209,12 +1210,22 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
                 logger.warning("not repairing papra=%s: %s", ref.papra_document_id, error)
                 continue
             except IndexFailed as error:
-                # The document reached the trash between this pass's read and the writer's
-                # own, and the writer refused it permanently. `diverged` already counted it,
-                # and that stays: at the moment we read it, the two sides really did
-                # disagree. What it does not cost is a repair unit or a lookup-error claim,
-                # and the walk moves on — which is the whole point of containing the repair
-                # rather than letting one document end the pass.
+                # Two ways to get here, and the walk cannot tell them apart because the exception
+                # carries no kind. Either the document reached the trash between this read and the
+                # writer's own — permanent, and the deletion pass owns it — or Papra answered
+                # without a readable text column, which is retryable and says nothing about the
+                # document at all. What the two share is that nothing was written, so the handling
+                # that matters is identical: `diverged` already counted it, because at the moment we
+                # read it the two sides really did disagree, and what it does *not* cost is a repair
+                # unit or a lookup-error claim. The walk moves on, which is the whole point of
+                # containing the repair rather than letting one document end the pass. It moves on
+                # per document, too: a Papra that answers every record without a text column spends
+                # the pass on one GET and one log line each, and does not converge. That is ~1,200
+                # GETs per pass at the current corpus size, once every six hours, with the client's
+                # own transport retries behind each one — loud in the log, and survivable because
+                # the loop catches everything this raises, so a whole verification pass is not lost.
+                # If a Papra upgrade ever makes that the steady state, the fix is on Papra's side,
+                # not a counter here.
                 logger.info("papra=%s was deleted behind the pass: %s",
                             ref.papra_document_id, error)
                 continue

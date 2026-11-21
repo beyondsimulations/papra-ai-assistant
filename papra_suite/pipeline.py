@@ -221,10 +221,10 @@ async def run_ocr_job(papra: PapraClient, ocr_llm: LLMClient, job: Job, *,
     if store.settings_flag("index_content_delivery"):
         # The same refusal `run_title_job` has made since the metadata handover, on the column this
         # loop owns by default. `serve` refuses to start both writers, but it decides that once, at
-        # startup, from its own configuration — while the loops are per process and `content`
-        # and the settings row live in a shared `state.db`. A second process, or a row edited
-        # beside a running `serve`, therefore leaves this loop armed and ungated. Checked before
-        # any model spend: a job nobody may act on should not cost a vision request per page.
+        # startup, from its own configuration — while the loops are per process and the settings row
+        # they read lives in a shared `state.db`. A second process, or a row edited beside a running
+        # `serve`, therefore leaves this loop armed and ungated. Checked before any model spend: a
+        # job nobody may act on should not cost a vision request per page.
         logger.info("ocr job skipped: papra=%s job=%s — Papra's text belongs to the index bridge "
                     "while index_content_delivery is on", job.document_id, job.id)
         return None
@@ -274,8 +274,12 @@ async def run_ocr_job(papra: PapraClient, ocr_llm: LLMClient, job: Job, *,
                          f"({limit} pages transcribed, nothing assembled): not writing it over "
                          f"Papra's text")
     # The handover may have landed while this job was running — OCR is one model request per
-    # page, minutes for a long document — and the loops are per process while the column and the
-    # settings row are shared. Read again, after the last await, immediately before the write.
+    # page, minutes for a long document — and the loops are per process while the settings row they
+    # read is shared. Read again, after the last await, immediately before the write. What this
+    # narrows is the window in this process; it is not exclusion. `update_document` is an HTTP call
+    # that awaits and, through `PapraClient._request`, retries after backoff — so the flag can still
+    # flip after this line and even between a first attempt and a retry. The write is the loss; the
+    # transcription is reproducible, so the safe side of the remaining race is the side that stops.
     if store.settings_flag("index_content_delivery"):
         logger.warning("ocr job result discarded: papra=%s job=%s — the index bridge took "
                        "ownership of Papra's text while this job was running, so the "

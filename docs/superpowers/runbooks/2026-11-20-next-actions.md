@@ -31,18 +31,22 @@ Deleting a fallback is only safe when you hold a copy of what the fallback produ
    `docker inspect papra-ai-assistant-papra-1 --format '{{json .Config.Env}}' | tr ',' '\n' | grep -i
    -E 'postgres|db'`.)
 
-2. The suite's own ledger. `VACUUM INTO` must be run through the `sqlite3` **CLI** — the Python API
-   will not do it, because `execute()` runs a single statement and autocommits nothing, so
-   `conn.execute("VACUUM INTO ...")` on a connection that has done no DML writes nothing at all (I hit
-   this writing the instruction below).
+2. The suite's own ledger, with `VACUUM INTO` through the `sqlite3` CLI. **Check the binary exists
+   before planning around it:** I measured the Papra container on this host (Node on Debian 13) and it
+   has no `sqlite3`, and the suite's Dokploy image is not in this repo so I could not measure it from
+   here. The command is only a command once `command -v sqlite3` answers.
 
    ```bash
+   docker exec <suite-container> command -v sqlite3        # decide which route from this line
    docker exec <suite-container> sqlite3 /data/state.db \
      "VACUUM INTO '/tmp/state-$(date +%F).db'"
    docker cp <suite-container>:/tmp/state-<date>.db /backup/
    ```
 
-   If the image has no `sqlite3` binary, stop `serve` and copy the file plus its `-wal`/`-shm` partners.
+   If it is not there, stop `serve` and copy the file plus its `-wal`/`-shm` partners. A `VACUUM INTO`
+   destination is self-contained and needs no `-wal` beside it; a copied live database is not, and a
+   `-db` without its `-wal` silently loses the transactions still in the log — which is the whole
+   reason the online route is worth the extra check.
 
 3. The Kreuzakt config you set in Step 0.3 (`OMLX_*`). Copy it somewhere that is not the Dokploy
    screen.
@@ -60,7 +64,7 @@ document back through the API you actually use:
 ```bash
 # replace the <placeholders>; the shape is what matters
 gunzip -c /backup/papra-<date>.sql.gz | docker exec -i <scratch-pg> psql -U <user> -d <scratch-db>
-docker run --rm -e DATABASE_URL=<scratch-database-url> -p 127.0.0.1:12211:12210 <papra-image@digest> &
+docker run --rm -e DATABASE_URL=<scratch-database-url> -p 127.0.0.1:12211:1221 <papra-image@digest> &
 curl -s -H "Authorization: Bearer <api-key>" \
   "http://127.0.0.1:12211/api/organizations/<org>/documents?limit=3" | head -c 400
 ```

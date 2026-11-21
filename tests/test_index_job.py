@@ -664,6 +664,44 @@ async def test_document_deleted_in_papra_is_left_to_the_deletion_pass(store, job
     assert store.ledger_get(ORG, DOC_ID).kreuzakt_id is None
 
 
+async def test_an_unreadable_content_column_fails_the_job_visibly_and_recovers(
+        store, job, fake_papra, fake_kz):
+    """The lifecycle of the missing-column guard, through the worker rather than the function.
+
+    `deliver_content` raising is the easy half; what an operator needs to know is whether the
+    document ends up stuck where no command reaches it. This drives the handler directly, which is
+    the part that can be tested without a live loop, then pins the three facts the loop turns that
+    exception into: the retryable classification, a row Papra was not written to, and no receipt
+    stamped for a write that did not happen.
+
+    The two halves the handler cannot show are recorded here rather than left to inference.
+    `worker_loop` classifies permanence from `error.permanent` or a 4xx status, and an `IndexFailed`
+    carries neither, so the row goes back to `pending` with `attempts` raised — visible in
+    `papra-suite jobs`, retried on the 30s/2min/8min backoff, `failed` after three. And the row is
+    *not* visible in `check`: every one of its counters is ledger-derived, which its own permanent
+    -failure message says outright. So the recovery is not `jobs --reset` — the row was never
+    terminal, and `reset_job` refuses terminal rows — it is the retry itself, or `ledger --requeue`
+    for the queued half.
+
+    `permanent is False` is the assertion that keeps the document reachable. A renamed column would
+    be a Papra upgrade, and a permanently-failed job is one `check` cannot see and only `--reset`
+    revives; a transient answer must not put a document there.
+    """
+    store.set_setting("index_content_delivery", "true")
+    del fake_papra.document["content"]
+
+    with pytest.raises(IndexFailed, match="did not answer with a text column") as exc:
+        await run_index_job(fake_kz, store, job, papra=fake_papra, poll_s=0, wait_timeout_s=5)
+
+    assert exc.value.permanent is False     # a retry may succeed; a permanent strand needs --reset
+    # `getattr(error, "status", None)` is how `worker_loop` spots a 4xx; `IndexFailed` carries no
+    # status at all unless a client error set one, so that trigger cannot fire here. Asserted by
+    # lookup rather than attribute: the absence *is* the property.
+    assert getattr(exc.value, "status", None) is None
+    assert fake_papra.patched == []
+    assert store.ledger_get(ORG, DOC_ID).delivered_sha is None   # no receipt for a lost write
+
+
 # --- the four measured queue outcomes ---------------------------------------------
 
 async def test_a_completed_row_without_a_document_id_reuploads_then_says_vanished(
