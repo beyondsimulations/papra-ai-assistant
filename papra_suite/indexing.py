@@ -2316,13 +2316,13 @@ async def _apply_mark(store: Store, kz, ref: LedgerRef) -> str:
             # exactly the case that generation belongs to, and `stale` is what `check` already
             # counts for a binding that points at an index that has gone away.
             return "stale"
-        # Bound, but under an index that no longer exists: `mark_deleted` answered `(-1, -1)` for a
-        # row that carries an id. The row still got its `deleted_at` — the reference is gone either
-        # way — it just queues nothing, because a stale integer names no document we may destroy,
-        # and the same number may belong to different content now. `ledger_unbind` still runs below,
-        # where its own generation fence decides the outcome: a binding from a destroyed index is
-        # already outside the fence, so this one stays as it was, and the tests that pin that fact
-        # are unchanged.
+        # Bound, but under an index that no longer exists: `mark_deleted` answered
+        # `(-1, -1, generation)` for a row that carries an id. The row still got its `deleted_at` —
+        # the reference is gone either way — it just queues nothing, because a stale integer names
+        # no document we may destroy, and the same number may belong to different content now.
+        # `ledger_unbind` still runs below, where its own generation fence decides the outcome: a
+        # binding from a destroyed index is already outside the fence, so this one stays as it was,
+        # and the tests that pin that fact are unchanged.
         logger.warning(
             "marked papra=%s/%s deleted with a stale binding to a superseded generation: "
             "nothing queued, because that integer names nothing we may destroy",

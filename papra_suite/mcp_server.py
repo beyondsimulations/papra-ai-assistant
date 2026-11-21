@@ -311,6 +311,14 @@ class HostOriginFirstMiddleware:
     `TransportSecurityMiddleware.validate_request` — the same object the session manager uses, with
     the same settings — one layer earlier. Re-implementing header parsing here would be a second
     implementation to keep correct, which is what the spec warns against.
+
+    **Only `http` scopes are judged, and that is a decision, not a hole.** The check reads headers,
+    so a `websocket` or `lifespan` scope has nothing for it to look at and is forwarded untouched —
+    and `TrailingSlashMiddleware` below does forward `websocket` scopes. Nothing is reachable that
+    way: the app carries one route, a `starlette.routing.Route` on `/mcp`, and no websocket route at
+    all (measured on the built app; the route set itself is pinned by
+    `test_the_listener_serves_one_route_and_no_other`). Add a second mount or a websocket route and
+    this paragraph is the thing that has to change.
     """
 
     def __init__(self, app, security: TransportSecuritySettings) -> None:

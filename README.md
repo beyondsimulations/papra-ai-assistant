@@ -1051,6 +1051,10 @@ not open, because that is the moment this readout is worth something.
   environment at every start, so before it has ever run,
   `PAPRA_CONTENT_SHRINK_POLICY=allow papra-suite check` prints `policy=refuse` (measured: the config
   object reports `allow`, the line reports `refuse`, and the store is the one the writer reads).
+  The same rewrite ends a hand-edit: with those rows edited to `allow` and `0.10`, one startup put
+  them back to `refuse` and `0.5` (measured, through the startup writer itself). To move the policy
+  durably, change `PAPRA_CONTENT_SHRINK_POLICY` / `PAPRA_CONTENT_SHRINK_RATIO` in the environment and
+  restart; an edited row is a one-process experiment, which is the right shape for trying `allow`.
   `refused` is cumulative across the whole corpus, and `last=` names
   the document, the characters held and the characters offered. A non-zero count is either the gate
   saving text or the wrong policy for this corpus — `check` cannot tell you which, and that is the

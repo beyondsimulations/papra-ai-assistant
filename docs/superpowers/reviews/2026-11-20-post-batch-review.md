@@ -582,3 +582,56 @@ but that file can notice the regression.
 loop must not `down -v` the stack. That is fine for correctness and bad for the suite's assumptions.
 Either the suite purges its own documents at teardown, or the scratch `/data` gets a periodic reset;
 this round changed neither.
+
+---
+
+## Addendum (2026-11-21): F10's disposition, item by item
+
+F10 was "listed, not argued individually", so each line was argued here only by re-running it against
+the current tree. Two were already closed by earlier commits in this range, two were real and one of
+those was worse than reported, and one report was wrong about how bad it was.
+
+- **`record_shrink_refusal` lost update — real, fixed `0972a1b`.** Reproduced first: a second
+  connection committed its refusal between the read and the write, and the method returned `1` and
+  persisted `1` while the other process's refusal vanished. It is not "a counter a little low": that
+  settings row is the only record that a shrink refusal happened at all. `BEGIN IMMEDIATE` now covers
+  the read-modify-write, matching the file's own three precedents.
+- **Unreachable `else` after the cleanup fence — real as a claim, fixed `c52be27`.** Behaviour did not
+  change, and that was measured rather than argued: restoring the ternary with `else current + 1000`
+  left all 1656 tests passing, so the branch is unexercised. The comment now says why the two operands
+  are equal wherever the unbind happens.
+- **`_index_lacks_document` window comment — already closed.** `indexing.py` says "Narrowed, not
+  closed: this await is a window" and names the survivable end state. No change.
+- **`_require_documents_since` forwards what it validated — real, and not latent, fixed `ca9b572`.**
+  Measured on the pinned container (1235 rows, future cutoff): `since=2030-01-01` → 0 rows,
+  `since=" 2030-01-01"` → **1235** rows, trailing space → 0. So a leading space is precisely the
+  "re-read everything" answer this guard exists to refuse, and the asymmetry is not guessable from the
+  shape. No shipped caller pads, which is the only reason it had not surfaced.
+- **`verify_once` read the epoch once per pass — real, fixed `9e68db5`.** The report lying was the
+  reported symptom; the sharper one is that an id from the destroyed index is answered by the *new*
+  index about a different document, and the equality branch then writes a delivery receipt for a
+  comparison that was never made against this document (the repair itself is fenced, and that test
+  already existed). The epoch is re-read per reference and a moved epoch stops the pass with one ERROR
+  line naming both epochs.
+- **`raw_path` invented for a client that sent none — already closed by `dac2497`.** The rewriter
+  touches the field only when it was present and held exactly `<path>/`.
+- **Non-`http` scopes skip the Host/Origin guard — recorded as a decision.** The guard is a header
+  check and `TrailingSlashMiddleware` forwards `websocket` scopes, so the pair needed a sentence.
+  Measured on the built app: one route, a `starlette.routing.Route` on `/mcp`, no websocket route; the
+  route set is pinned by `test_the_listener_serves_one_route_and_no_other`.
+- **Comment and docstring rot — fixed across `c52be27` and `4fd4369`.** `ledger_mark_deleted` returns
+  `(kreuzakt_id, remaining, generation)` and its own later paragraphs still said `(-1, -1)` and
+  `(7, 0)`; the `stale_bindings` bullet and the stale-binding comment repeated it. The shrink comment
+  claimed "any of the four callers" of `deliver_content`: counted through the AST, the package has two
+  production call sites (`_outcome`, `verify_once`) and 17 in tests.
+- **Shrink rows re-seeded from env at every `serve` — README sentence added, and measured**: rows
+  hand-edited to `allow` / `0.10` read back `refuse` / `0.5` after one startup. The README now says a
+  hand-edit is a one-process experiment and names the environment variables to change instead.
+
+**Two things this round surfaced that the review did not know.** The wrap-artefact class behind S9 was
+larger than the eight sites it listed — 22 found by a length signature, then 15 more when that
+signature was corrected from a vocabulary list to a length test (`4fd4369` says why the first scan was
+not enough). And `ruff check --select E501` does not report a line carrying a `# noqa:` pragma: a
+172-character line passes with the pragma and is flagged the moment the pragma is renamed, which is why
+the three remaining 103–107 character lines in the package are all `# noqa: BLE001 - …` lines and all
+pre-date this range. Line length has to be measured independently of the lint gate.
