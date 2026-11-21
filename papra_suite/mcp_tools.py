@@ -96,16 +96,10 @@ TEXT_FIELD_MAX_CHARS = 200
 #: arrives after the client gave up is not an answer.
 TOOL_DEADLINE_S = 15.0
 
-#: A client-visible message, bounded. Same number as `mcp_server.CLIENT_MESSAGE_LIMIT`, re-declared
-#: here because the import runs the other way: `mcp_server` registers these tools, so nothing in
-#: this module may import from it.
+#: A client-visible message, bounded, and the only definition of the number: `mcp_server` imports
+#: this constant and the shared `IndexUnavailable` below from here, because registration runs the
+#: other way — `mcp_server` registers these tools, so nothing in this module may import from it.
 CLIENT_MESSAGE_LIMIT = 240
-
-#: The two shapes `/api/documents` demonstrably filters on, copied from `kreuzakt_client`'s own
-#: validator (which refuses the others). Kept here so the refusal reaches the caller as
-#: `invalid-request` — their mistake — rather than as an upstream error. Matched with `fullmatch`
-#: below: with `match`, the trailing `$` still permitted a newline, so `2026-01-01\n` passed this
-#: check and a shape nobody chose reached the wire.
 
 
 class IndexUnavailable(ToolError):

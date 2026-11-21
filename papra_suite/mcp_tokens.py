@@ -90,7 +90,6 @@ MAX_ORG_IDS = 8
 
 #: Exit codes, with the meaning `check`, `replay`, `metadata` and `ledger` give them: `0` the
 #: command did what was asked, `1` it stopped partway, `2` it would not start at all.
-
 EXIT_OK = 0
 EXIT_INCOMPLETE = 1
 EXIT_REFUSED = 2

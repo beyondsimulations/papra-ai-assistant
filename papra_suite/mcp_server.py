@@ -117,21 +117,18 @@ MCP_NONLOOPBACK_SETTING = "mcp_bind_nonloopback"
 #: The scope every token carries. Scoping *buckets* is the store's business; this only exists
 #: because the SDK's `AccessToken` requires a non-empty scope list, and a required scope nobody
 #: checks would be a lie in the token.
-
 SCOPE_READ = "papra:read"
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 #: An upstream's message, bounded before it reaches a client or a log line. The spec's error model
 #: is "stable, sanitised codes"; a Kreuzakt body is neither, and it is not ours to relay.
-
 UPSTREAM_MESSAGE_LIMIT = 180
 
 #: The one path the MCP endpoint is served on. `streamable_http_app()` mounts it, and the name
 #: exists so `TrailingSlashMiddleware` can normalise the trailing-slash form without repeating the
 #: literal. If the SDK ever moves the endpoint, `tests/test_mcp_redirect_scheme.py` fails: the
 #: normaliser stops matching, and the redirect it removed comes back.
-
 MCP_PATH = "/mcp"
 
 #: The peers whose `X-Forwarded-*` headers this listener believes, and the only reason
@@ -601,10 +598,6 @@ def _upstream_reason(error: Exception) -> str:
 CORRUPT_GENERATION_HINT = ("the ledger's index_generation names no current generation, so every "
                            "count would be a guess — `papra-suite ledger --status` names the row "
                            "and `ledger --invalidate` is the repair")
-
-#: How long one tool message may be on its way to an agent lives in `mcp_tools.CLIENT_MESSAGE_LIMIT`
-#: from Task 13 on: it is the bound of the shared `IndexUnavailable`, which now lives there too.
-
 
 def _generation_is_corrupt(store: Store) -> bool:
     """Whether this store is in the one `ValueError` state this tool knows how to repair.
