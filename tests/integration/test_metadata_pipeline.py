@@ -42,12 +42,15 @@ from papra_suite.kreuzakt_client import KreuzaktClient
 from papra_suite.papra_client import PapraClient
 from papra_suite.pipeline import sweep_once
 from papra_suite.store import Store
-from tests.integration.conftest import _skip_or_fail
+from tests.integration.conftest import RUN_TOKEN, _skip_or_fail
 
 pytestmark = pytest.mark.integration
 
 KREUZAKT_URL = os.environ.get("PAPRA_KREUZAKT_URL", "http://127.0.0.1:12400")
-TEXT_LAYER_MARKER = "papra-metadata-marker-3d7b19"
+#: Per-run (`conftest.RUN_TOKEN`). This test's whole subject is the `original_filename`
+#: Kreuzakt gives OUR upload, and in the run this fixes it answered with an earlier run's
+#: name, for a Papra document this suite never created.
+TEXT_LAYER_MARKER = f"papra-metadata-marker-{RUN_TOKEN}"
 
 
 def _kreuzakt_is_up() -> bool:

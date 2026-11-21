@@ -6,6 +6,31 @@ import httpx
 import pytest
 
 PAPRA_TEST_URL = "http://127.0.0.1:12210"
+
+#: Text that reaches the index is unique per RUN, not merely per test.
+#:
+#: Two facts about this suite's own scratch stack, both measured on 2026-11-21 after a pair of
+#: failures no unit test could have seen:
+#:
+#: 1. The index is never emptied between runs, so old rows compete with new ones. A findability
+#:    assertion shaped like "the survivor is among the hits for the marker" failed with `936 hit(s)
+#:    for the marker`: nine hundred documents from earlier runs carry that text, which makes the
+#:    assertion a statement about the size of the returned page rather than about the survivor.
+#: 2. A run can be handed a row it did not create. A document this run had just indexed answered
+#:    `GET /api/documents/93` with `added_at` 2026-11-20 and `stored_filename`
+#:    `843e5fcd620e_papra-doc-vi7onwqctvjrqiaqziexk0qx-843e5fcd.pdf` — a name belonging to a Papra
+#:    document this run never made, in an index that has since reached id 1196.
+#:
+#: Why the bytes were ever equal is NOT established here, and is worth saying so: `make_pdf` output
+#: for identical text hashed the same in two processes started within one second and differently
+#: when they were started 4 seconds apart, so the suite was relying on a timestamp inside the PDF
+#: writer to be unique. Text is the part this harness actually controls, so the text carries the
+#: token. Reusing a token reproduces one run's collisions on purpose: `PAPRA_IT_RUN_TOKEN`.
+#:
+#: This is the harness meeting the product, not a product defect: dedup by content hash is exactly
+#: what the reference counting is built for, and the twin tests rely on it deliberately by sharing
+#: one buffer inside one test.
+RUN_TOKEN = os.environ.get("PAPRA_IT_RUN_TOKEN") or uuid.uuid4().hex[:10]
 API_KEY_PERMISSIONS = [
     "organizations:read",
     "documents:create",

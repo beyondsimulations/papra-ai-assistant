@@ -42,14 +42,22 @@ from papra_suite.mail import poll_mailbox_once
 from papra_suite.papra_client import PapraClient
 from papra_suite.pipeline import enqueue_index_job, sweep_once
 from papra_suite.store import Store
-from tests.integration.conftest import _skip_or_fail, inject_message, purge_greenmail_inbox
+from tests.integration.conftest import (
+    RUN_TOKEN,
+    _skip_or_fail,
+    inject_message,
+    purge_greenmail_inbox,
+)
 
 pytestmark = pytest.mark.integration
 
 KREUZAKT_URL = os.environ.get("PAPRA_KREUZAKT_URL", "http://127.0.0.1:12400")
 # One marker in the PDF's own text layer. Extraction may phrase a document any way
 # it likes; it cannot invent this string without reading the file it was given.
-TEXT_LAYER_MARKER = "papra-index-bridge-marker-8f2c1a"
+#: Per-run, for the measurements in `conftest.RUN_TOKEN`: with a fixed marker every run's
+#: synthetic documents carry identical text, and this suite has been handed a row an
+#: earlier run created.
+TEXT_LAYER_MARKER = f"papra-index-bridge-marker-{RUN_TOKEN}"
 ALLOW = parse_allowlist("sender@example.com")
 
 
@@ -99,6 +107,9 @@ def make_pdf(marker: str = TEXT_LAYER_MARKER) -> bytes:
     page = pdf.new_page()
     page.insert_text((72, 72), "Rechnung Nr. 4711")
     page.insert_text((72, 110), f"Referenz: {marker}")
+    # In the TEXT, not the filename: content is what Kreuzakt hashes. Callers that pass their own
+    # marker (`keeper-first-7b1c`, `total-marker-3`) get the run's uniqueness from this line.
+    page.insert_text((72, 150), f"run {RUN_TOKEN}")
     data = pdf.tobytes()
     pdf.close()
     return data

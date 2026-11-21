@@ -287,9 +287,18 @@ async def test_one_reference_going_away_leaves_the_survivor_searchable(buckets, 
     # The survivor, asked of the index itself rather than of our bookkeeping.
     document = await buckets.kreuzakt.get_document(first_id)
     assert document.content.strip(), "the survivor lost its text"
-    hits, hits_total = await buckets.kreuzakt.search("papra-index-bridge-marker")
-    assert first_id in {hit.id for hit in hits}, \
-        f"the survivor stopped being findable: {hits_total} hit(s) for the marker"
+    # Ask for THIS run's marker. The literal would ask for the family, and the family now has
+    # hundreds of rows from earlier runs: the assertion would be about the page limit, not about
+    # the survivor. The message separates the two ways this can fail, because they are different
+    # bugs — one is our delete path, the other is this suite accumulating documents.
+    hits, hits_total = await buckets.kreuzakt.search(TEXT_LAYER_MARKER)
+    page = {hit.id for hit in hits}
+    assert first_id in page, (
+        f"the survivor stopped being findable: {hits_total} hit(s) for this run's marker, "
+        f"{len(hits)} in the returned page"
+        + (" — the answer was truncated, so the index has more marker documents than one page; "
+           "this is accumulation, not a delete" if len(hits) < hits_total else
+           " — the marker matched nothing else, so the survivor really is gone from the index"))
 
 
 async def test_the_index_entry_dies_with_the_last_reference_and_not_before(buckets, monkeypatch):

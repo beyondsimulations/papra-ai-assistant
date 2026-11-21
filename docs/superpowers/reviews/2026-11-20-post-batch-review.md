@@ -536,3 +536,49 @@ tests were separately confirmed to depend on page 2, not merely on a total.
 
 Add T1 to the fix list at step 1 (it is the shrink gate's own coverage), and T2/T3 to step 4 with the
 other claim fixes. T1 is the only one that changes what the suite can detect.
+
+---
+
+## Addendum (2026-11-21): the "unexplained" integration failure is explained
+
+`test_the_keyless_index_title_is_our_upload_name_and_is_never_delivered` failed twice during the B2/B3
+work and was recorded in those commit messages as *unexplained, not filed as a flake*. It has now been
+reproduced on purpose, with the diagnostic assertions added at the time supplying the evidence, and the
+second failure it dragged in names the same mechanism.
+
+**What was measured.** Two failures in one integration run:
+
+- `test_the_keyless_index_title_…`: `the index answered
+  'papra-doc-vi7onwqctvjrqiaqziexk0qx-843e5fcd.pdf' … expected …
+  'papra-doc-uksa6tdjgsxpdxtmuvfp5jnm-843e5fcd.pdf'`. The row it pointed at, `GET
+  /api/documents/93`, answers `added_at` `2026-11-20T04:24:38.813Z` and `stored_filename`
+  `843e5fcd620e_papra-doc-vi7onwqctvjrqiaqziexk0qx-843e5fcd.pdf` — a Papra document from an earlier
+  run, in an index whose newest row that day was 1196.
+- `test_one_reference_going_away_leaves_the_survivor_searchable`: `the survivor stopped being findable:
+  936 hit(s) for the marker`. 936 is not a coincidence: the scratch index is never emptied between
+  runs, and every run indexed a document containing the same fixed marker text.
+
+**The two things that were actually wrong** are both in the harness, not in the bridge:
+
+1. `search(TEXT_LAYER_MARKER)` used a literal, so the assertion asked about the marker *family*, which
+   now has hundreds of rows, and reduced to "is our document on the returned page".
+2. The synthetic documents' *text* was a module constant, so the only thing distinguishing one run's
+   bytes from another's was a timestamp stamped by the PDF writer. Measured directly: identical text
+   hashed the same in two processes started within one second (`8687c3f8…` twice) and differently when
+   they were 4 s apart. A test suite cannot be correct on that basis.
+
+**What is still not established**: why the two runs' bytes were equal often enough to bind row 93 at
+all — the measurements above say they usually differ. It does not need to be resolved to fix the
+harness, and the fix does not assume an answer.
+
+**Fix** (see `tests/integration/conftest.py:RUN_TOKEN`): the run token goes into the *text*, the part
+the harness controls; `PAPRA_IT_RUN_TOKEN` pins it to reproduce a run deliberately; the findability
+assertion now asks for this run's marker and its message distinguishes "answer truncated, this is
+accumulation" from "marker matched nothing else, the survivor is gone". Pinned by
+`tests/test_live_suite_hygiene.py` — a literal marker makes every live test green again, so nothing
+but that file can notice the regression.
+
+**Operator decision this surfaces**: the scratch Kreuzakt index grows without bound because the daily
+loop must not `down -v` the stack. That is fine for correctness and bad for the suite's assumptions.
+Either the suite purges its own documents at teardown, or the scratch `/data` gets a periodic reset;
+this round changed neither.
