@@ -2031,12 +2031,13 @@ class Store:
         that appears in neither `cleanup_pending` nor `cleanup_failed` — which is how a deleted
         document keeps staying searchable while every counter reads clean.
 
-        `(-1, -1)` means the row has no Kreuzakt id (or does not exist), i.e.
-        there is nothing upstream to delete — a different answer from `(7, 0)`,
+        `(-1, -1, generation)` means the row has no Kreuzakt id (or does not exist), i.e.
+        there is nothing upstream to delete — a different answer from `(7, 0, generation)`,
         which means "this was the last live reference to Kreuzakt document 7" and
         is what authorises the upstream delete.
 
-        A row still bound under a superseded generation also answers `(-1, -1)`,
+        A row still bound under a superseded generation also answers `(-1, -1, generation)`,
+        the sentinel in both numeric slots and the epoch this transaction read in the third,
         and that is the answer that has to be in the returned *id* and not just in
         the count: a stale integer means nothing, so it cannot authorise anything,
         and handing it back as though it did would point the caller's delete at

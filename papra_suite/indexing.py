@@ -1870,8 +1870,8 @@ class DeletionResult:
       *without* a delete call: the index no longer has that document at all, so the debt is
       paid rather than owed. Without that check the intent would fail five times against a
       404 and land in `failed`, which reads as an outage and is nothing of the sort.
-    * `stale_bindings` is the `(-1, -1)` answer from `ledger_mark_deleted` counted as its own
-      outcome. A reference bound to a superseded index is still marked deleted — the
+    * `stale_bindings` is the `(-1, -1, generation)` answer from `ledger_mark_deleted` counted
+      as its own outcome. A reference bound to a superseded index is still marked deleted — the
       reference is gone whatever index it pointed at — but it queues nothing, and a corpus
       full of those has to be visible as itself rather than as a corpus with nothing to do.
     * `quarantined` and `brake_tripped` are the two suppression mechanisms, and they are alarms
@@ -2967,8 +2967,13 @@ async def run_cleanup(store: Store, papra, kz, *, now: str | None = None) -> Cle
         affected = store.ledger_resolve([kreuzakt_id], generation=current)
         store.ledger_unbind(
             expected_kreuzakt_id=kreuzakt_id,
-            generation=ref.cleanup_generation if ref.cleanup_generation is not None
-            else current,
+            # `current` is the same integer as `ref.cleanup_generation` by the time this runs:
+            # both fences above compare the two and skip the row when they differ, so arriving
+            # here has already proved them equal. The `… if … is not None else …` that used to
+            # sit here implied a row could reach this line with no queued generation, which the
+            # fences exclude; `current` is also the fresher reading of the two, taken after the
+            # delete's own await rather than before it.
+            generation=current,
             reason=f"kreuzakt document {kreuzakt_id} deleted by the cleanup pass")
         for item in affected:
             _readmit_index_job(
