@@ -44,6 +44,7 @@ from papra_suite.indexing import (
     METADATA_PROTECTED,
     METADATA_WRITTEN,
     DeliveryDisabled,
+    GenerationSuperseded,
     IndexFailed,
     deliver_metadata,
 )
@@ -314,6 +315,12 @@ async def _walk(store: Store, refs, *, fields, force: bool, dry_run: bool, confi
     if own_clients:
         papra = PapraClient(config.papra_base_url, config.papra_api_key)
         kreuzakt = KreuzaktClient(config.kreuzakt_base_url)
+    # The epoch the whole scope was selected against, read again before each write. A rebuild is
+    # another process and `bump_generation` does not ask this walk's permission; when it lands, the
+    # remaining `kz_doc` values are evidence about an index that no longer exists, and continuing
+    # would spend one PATCH per reference on titles read out of a destroyed database. So an epoch
+    # move stops the run the way a closing gate stops it, and the summary says so.
+    scope_generation = store.get_generation()
     written = 0
     protected = 0
     overrode = 0
@@ -321,6 +328,7 @@ async def _walk(store: Store, refs, *, fields, force: bool, dry_run: bool, confi
     refused = 0
     walked = 0
     gate_closed = ""
+    epoch_moved = ""
     try:
         for ref in refs:
             # The flags as they stand before this call, so "how many human values did this
@@ -337,8 +345,16 @@ async def _walk(store: Store, refs, *, fields, force: bool, dry_run: bool, confi
                       f"{ref.kreuzakt_id}: {error}")
                 continue
             try:
-                result = await deliver_metadata(papra, store, ref, kz_doc, fields=fields,
+                result = await deliver_metadata(papra, store, ref, kz_doc,
+                                                generation=scope_generation, fields=fields,
                                                 force=force, dry_run=dry_run)
+            except GenerationSuperseded as error:
+                # Not a per-document refusal: the epoch moved under the run, so every reference
+                # still to come carries evidence from a destroyed index. Counted apart from
+                # `refused`, which means "Papra said no about THIS document", and reported as where
+                # the run stopped, because the operator needs the boundary to re-run the remainder.
+                epoch_moved = str(error)
+                break
             except (PapraError, IndexFailed) as error:
                 # Papra said no, or said the document is in the trash. Counted apart from an
                 # unreadable index row because the two send an operator to different
@@ -380,11 +396,17 @@ async def _walk(store: Store, refs, *, fields, force: bool, dry_run: bool, confi
     if gate_closed:
         summary += (f", gate closed after {walked} of {len(refs)} references; the rest were "
                     "not attempted")
+    if epoch_moved:
+        # Stated apart from the gate because the next command differs: a closed gate is reopened by
+        # the operator, an epoch move is waited out by a re-index that rebinds the scope. Either way
+        # the boundary is the useful number, since the remainder is what has to be re-run.
+        summary += (f", index generation changed after {walked} of {len(refs)} references; the "
+                    "rest were not attempted, re-run after the re-index")
     print(("dry run: " if dry_run else "") + summary)
     if dry_run and protected:
         print("protected fields are a human's; `papra-suite metadata --restore-auto "
               "[--field F]` hands them back to automatic delivery")
-    return EXIT_INCOMPLETE if (unreadable or refused or gate_closed) else EXIT_OK
+    return EXIT_INCOMPLETE if (unreadable or refused or gate_closed or epoch_moved) else EXIT_OK
 
 
 def _action(result, field: str) -> str:

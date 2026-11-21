@@ -1607,3 +1607,183 @@ def test_restore_auto_needs_no_papra_and_no_index(tmp_path, capsys):
     finally:
         fresh.close()
     assert "0" in capsys.readouterr().out
+
+
+class RebuildingIndex(ScriptedIndex):
+    """The index is rebuilt in another process while the CLI walks the scope.
+
+    Bumps between the first and the second reference: the run has written one document, and every
+    `kz_doc` from here on is an answer about an index that no longer exists.
+    """
+
+    def __init__(self, store, document=None) -> None:
+        super().__init__(document)
+        self.store = store
+
+    async def get_document(self, document_id: int) -> KzDocument:
+        if len(self.reads) == 1:
+            self.store.bump_generation()
+        return await super().get_document(document_id)
+
+
+async def test_a_superseded_generation_refuses_before_any_read_or_write(store, fake_papra):
+    """One reference, epoch moved: nothing written, no GET, and the row is left as found.
+
+    This is the fence the content path has had since Task 7 and the metadata path never had. The
+    interim state the cutover runbook documents — metadata delivery on with content delivery off —
+    had no epoch fence anywhere on the write path, and a wrong title also stamps `written_name`,
+    which is what later makes a human rename look like ours.
+    """
+    open_gate(store)
+    reads_before = fake_papra.get_calls
+    store.bump_generation()
+
+    with pytest.raises(indexing.GenerationSuperseded) as exc:
+        await deliver_metadata(fake_papra, store, ref_with(), kz_only(title="Rechnung 4711"))
+
+    assert "superseded" in str(exc.value)
+    assert fake_papra.patch_calls == 0
+    assert fake_papra.get_calls == reads_before, \
+        "the fence ran after the read it protects nothing from"
+    assert store.ledger_get(ORG, DOC_ID).written_name is None, \
+        "ownership booked for a write that never happened"
+
+
+async def test_a_rebound_row_does_not_earn_a_rebuilt_index_a_write_of_old_evidence(
+        store, fake_papra):
+    """The comparison is against the epoch the evidence was read under, never the row's.
+
+    `ref` here is a stale snapshot, which is what a caller holds during a rebuild: the live row has
+    been rebound to id 8 under generation 2, while this snapshot — and the `kz_doc` fetched
+    from it — still describes generation 1. Deriving the epoch from the row makes the fence agree
+    with a rebuild instead of refusing it, and Papra gets a title read from an index document that
+    has been destroyed and may now belong to other bytes.
+
+    This is why `generation` is a parameter at all. The default is correct for a caller whose
+    evidence came from a row bound to the live generation; a caller that fetched first and can be
+    stale underneath has to say which epoch it fetched under, and the index job is exactly that
+    caller because its row can be rebound between the read and the write.
+    """
+    open_gate(store)
+    store.bump_generation()
+    stale_snapshot = ref_with(kreuzakt_id=7, delivered_generation=1)
+
+    with pytest.raises(indexing.GenerationSuperseded) as exc:
+        await deliver_metadata(fake_papra, store, stale_snapshot,
+                              kz_only(title="Rechnung 4711"), generation=1)
+
+    assert "1 was superseded by 2" in str(exc.value)
+    assert fake_papra.patch_calls == 0
+    assert fake_papra.get_calls == 0
+
+    # And the same call is allowed once the evidence is the current epoch's: the fence refuses
+    # stale evidence, not delivery. The rebind moved the id, so the current fetch is for id 8.
+    store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID, kreuzakt_id=8,
+                                 generation=2)
+    fresh = store.ledger_get(ORG, DOC_ID)
+    assert (await deliver_metadata(fake_papra, store, fresh,
+                                   kz_only(doc_id=8, title="Rechnung 4711", description="",
+                                           document_date=None),
+                                   generation=2)).name_action == "written"
+
+
+async def test_a_rebind_after_the_read_does_not_make_stale_evidence_current(store,
+                                                                           fake_papra):
+    """The caller's epoch is the one that gets compared, and this is the case that proves it.
+
+    Generation 1 is still live, so `store.get_generation()` matches what the caller passed: the
+    write is allowed on the epoch alone. What is not allowed is the identity of the evidence. The
+    row has been rebound under that same epoch to a different index document, so the title this
+    caller is holding was read from an id that is no longer the reference's.
+
+    No mutation of the epoch comparison catches this, and it is not meant to: the epoch answers
+    "does this index still exist", the id answers "is this still our document", and a rebuild that
+    lands inside an epoch move is precisely the case where the first stays yes and the second turns
+    no. The two checks are therefore both here, and the id check is what fails when the epoch check
+    is the only one.
+    """
+    open_gate(store)
+    stale_snapshot = ref_with(kreuzakt_id=7, delivered_generation=1)
+    store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID, kreuzakt_id=8,
+                                 generation=1)
+
+    with pytest.raises(indexing.KreuzaktIdSuperseded) as exc:
+        await deliver_metadata(fake_papra, store, stale_snapshot,
+                              kz_only(title="Rechnung 4711"), generation=1)
+
+    assert "no longer" in str(exc.value)
+    assert fake_papra.patch_calls == 0
+    assert fake_papra.get_calls == 0
+    assert store.ledger_get(ORG, DOC_ID).written_name is None
+
+
+def test_a_rebuild_mid_walk_stops_the_run_and_keeps_its_report(store, fake_papra, tmp_path,
+                                                              capsys):
+    """The epoch moving under a whole-corpus walk is not a per-document refusal.
+
+    Same shape as the closing gate and deliberately a different counter: a gate is reopened by the
+    operator, an epoch move is waited out by a re-index that rebinds the scope, and the remainder is
+    what has to be re-run. `ScriptedIndex` serves one document for every id, which is exactly the
+    dangerous shape here — after the bump, references 2 and 3 still answer, so without the stop the
+    walk would PATCH a title it read from a destroyed index into each of them.
+
+    The first document keeps its write: it was delivered while the evidence was still current, and a
+    run that discarded completed work because the epoch moved afterwards would teach the operator to
+    run the command with the index stopped.
+    """
+    from papra_suite.metadata_cli import run_metadata
+
+    open_gate(store)
+    for document_id, kreuzakt_id in (("doc-2", 8), ("doc-3", 9)):
+        seed_reference(store, document_id=document_id, kreuzakt_id=kreuzakt_id)
+        seed_papra_document(fake_papra, document_id, name=NAME)
+
+    index = RebuildingIndex(store)
+    code = run_metadata(configuration(tmp_path), cli_args(), store=store, papra=fake_papra,
+                        kreuzakt=index)
+
+    assert code == 1, "an unfinished walk must not report success"
+    out = capsys.readouterr().out
+    assert "generation changed" in out, out
+    assert "1 of 3" in out, out
+    assert index.reads == [7, 8], "the walk kept fetching evidence from a destroyed index"
+    assert fake_papra.documents[(ORG, DOC_ID)]["name"] == "Rechnung 4711"   # already done
+    assert fake_papra.documents[(ORG, "doc-3")]["name"] == NAME             # never touched
+
+
+async def test_a_recycled_index_id_refuses_on_the_epoch_the_evidence_is_from(store,
+                                                                            fake_papra):
+    """The one case where the epoch says something the id cannot, which is why both are checked.
+
+    Kreuzakt ids are small integers reused by every rebuild — the fact `deliver_content`'s own fence
+    rests on. Here the rebuild has already run: the generation moved, the reference was rebound, and
+    the new document landed on the SAME id 7. The id comparison is satisfied and useless; only the
+    epoch the caller declares its evidence came from distinguishes "still our document" from "a
+    different document that inherited the number".
+
+    Written because an earlier mutation run showed this: replacing the caller's
+    `generation` with `ref.delivered_generation` passed every other test in this file, including the
+    two above. If that substitution is ever made, this is the test that says why it must not be.
+
+    The row handed over is the CURRENT one, which is what a caller that re-reads before writing
+    holds. Whether such a caller exists today is not the point of the pin: the parameter means "the
+    epoch my evidence came from", and a parameter whose value is silently recomputed from something
+    else is a fence that reports success while measuring the wrong thing.
+    """
+    open_gate(store)
+    store.bump_generation()
+    # The rebuild rebinds the reference under the new epoch — onto the recycled integer — and the
+    # row is read back after that, so the row is current and the evidence is not.
+    store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID, kreuzakt_id=7,
+                                 generation=2)
+    current_row = store.ledger_get(ORG, DOC_ID)
+
+    with pytest.raises(indexing.GenerationSuperseded) as exc:
+        await deliver_metadata(fake_papra, store, current_row,
+                              kz_only(doc_id=7, title="Fremde Rechnung", description="",
+                                      document_date=None),
+                              generation=1)
+
+    assert "1 was superseded by 2" in str(exc.value)
+    assert fake_papra.patch_calls == 0, "a recycled id delivered another document's title"
+    assert store.ledger_get(ORG, DOC_ID).written_name is None
