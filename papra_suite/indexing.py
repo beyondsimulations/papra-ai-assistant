@@ -2183,20 +2183,40 @@ async def _apply_mark(store: Store, kz, ref: LedgerRef) -> str:
     # `cleanup_failed`.
     kreuzakt_id, remaining, marked_generation = store.ledger_mark_deleted(
         papra_org_id=ref.papra_org_id, papra_document_id=ref.papra_document_id)
-    if ref.kreuzakt_id is None:
-        # Never indexed, so nothing upstream was ever created for it. The mark is the whole
-        # story — and it is not an anomaly. A corpus with many never-indexed documents is
-        # backlog, not damage, and warning about each one would bury the case below, which is.
-        logger.info("marked papra=%s/%s deleted with no binding: never indexed, so nothing is "
-                    "owed upstream", ref.papra_org_id, ref.papra_document_id)
-        return "unbound"
     if kreuzakt_id is None or kreuzakt_id <= 0:
-        # Bound, but under an index that no longer exists: `mark_deleted` answered `(-1, -1)`
-        # for a row that carries an id. The row still got its `deleted_at` — the reference is
-        # gone either way — it just queues nothing, because a stale integer names no document
-        # we may destroy, and the same number may belong to different content now. The row as
-        # it was read before the mark is the only place the two histories differ, so the
-        # distinction is taken there and counted separately.
+        # The marking transaction looked at the row and saw nothing it would authorise a delete
+        # against. Three histories produce that answer, and `ref` — the snapshot this pass read
+        # before the confirmation GET — cannot tell them apart, because the row may have been
+        # bound or re-pointed in that window by a finishing index job. So the three cases are
+        # separated by what the transaction itself saw, read here as a fresh row, and never by the
+        # snapshot: taking the label from `ref` is what filed a bound row as never-indexed and
+        # skipped both the queue and the unbind, leaving Kreuzakt holding a deleted document that no
+        # counter reports.
+        live = store.ledger_get(ref.papra_org_id, ref.papra_document_id)
+        if live is None or live.kreuzakt_id is None:
+            # Never indexed, so nothing upstream was ever created for it. The mark is the whole
+            # story — and it is not an anomaly. A corpus with many never-indexed documents is
+            # backlog, not damage, and warning about each one would bury the case below, which is.
+            logger.info("marked papra=%s/%s deleted with no binding: never indexed, so nothing is "
+                        "owed upstream", ref.papra_org_id, ref.papra_document_id)
+            return "unbound"
+        # Bound, but not to anything this index still means — the row carries an id and the
+        # transaction refused to hand it back. Two histories reach it and they behave differently,
+        # so they are separated here rather than assumed to be one.
+        if live.deleted_at is None:
+            # A binding this generation would still honour, landed in the window between this
+            # pass's read and the marking transaction. The transaction is the authority and it
+            # answered "nothing", so the row is decided by the generation it was marked against —
+            # exactly the case that generation belongs to, and `stale` is what `check` already
+            # counts for a binding that points at an index that has gone away.
+            return "stale"
+        # Bound, but under an index that no longer exists: `mark_deleted` answered `(-1, -1)` for a
+        # row that carries an id. The row still got its `deleted_at` — the reference is gone either
+        # way — it just queues nothing, because a stale integer names no document we may destroy,
+        # and the same number may belong to different content now. `ledger_unbind` still runs below,
+        # where its own generation fence decides the outcome: a binding from a destroyed index is
+        # already outside the fence, so this one stays as it was, and the tests that pin that fact
+        # are unchanged.
         logger.warning(
             "marked papra=%s/%s deleted with a stale binding to a superseded generation: "
             "nothing queued, because that integer names nothing we may destroy",

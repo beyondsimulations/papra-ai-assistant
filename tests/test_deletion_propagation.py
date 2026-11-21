@@ -2222,3 +2222,84 @@ async def test_the_probe_no_longer_runs_ahead_of_the_queued_deletes(store, papra
     probe_at = next(i for i, (method, route) in enumerate(calls)
                     if method == "GET" and route.endswith("/api/documents/2"))
     assert delete_at < probe_at, "the probe ran ahead of the queued delete again"
+
+
+async def test_a_binding_landed_after_the_read_is_still_a_delete_not_an_unbound(
+        store, papra, index, monkeypatch):
+    """The row is decided by what the marking transaction saw, never by this pass's snapshot.
+
+    `_apply_mark` branches on `ref.kreuzakt_id is None` — the `LedgerRef` read at the top of the
+    loop — and returns before `ledger_unbind` on that path. `ledger_mark_deleted` was changed to
+    answer `(id, remaining, generation)` from inside `BEGIN IMMEDIATE` precisely so the caller would
+    not have to trust its own arithmetic, and the snapshot is the same mistake one level up.
+
+    Reproduced with a wedge rather than described: a binding lands between the read and the mark,
+    which is what a finishing index job does to a document the user had already trashed. The
+    snapshot says unbound, the live row says bound to a document that exists.
+
+    The disposition is the assertion, not the label. Before the fix the pass returns `unbound`,
+    skips the queue AND skips the unbind, and the run below performs no delete: Kreuzakt keeps the
+    text of a document the user deleted, while `cleanup_state='none'` and `deleted_at` set put the
+    row outside `ledger_needs_index`, `ledger_cleanup_due` and `ledger_resolve`, so no counter on
+    any command reads it.
+    """
+    seed_reference(store, papra, kreuzakt_id=None, deleted=True)
+    original_mark = store.ledger_mark_deleted
+
+    def bind_then_mark(**kwargs):
+        store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID,
+                                     kreuzakt_id=7, generation=store.get_generation())
+        return original_mark(**kwargs)
+
+    monkeypatch.setattr(store, "ledger_mark_deleted", bind_then_mark)
+
+    result = await indexing.reconcile_deletions(store, papra, index)
+
+    assert (result.refs_marked, result.upstream_pending) == (1, 1), \
+        "a row bound by the marking transaction was filed as never-indexed"
+
+    cleanup = await indexing.run_cleanup(store, papra, index, now=due(store))
+
+    assert (cleanup.deleted, index.deleted) == (1, [7]), \
+        "the delete was never performed: the trashed document is still searchable"
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "done", \
+        "the debt settled without the upstream delete being performed"
+    assert store.ledger_resolve([7], generation=store.get_generation()) == []
+
+
+async def test_a_reference_that_only_looks_bound_still_queues_no_delete(store, papra,
+                                                                        index, monkeypatch):
+    """The other side of the same branch, because the fix reaches across it.
+
+    A binding that no generation would honour is written after the read. It must still not authorise
+    a delete: the transaction answers `(-1, -1)`, and an integer from a superseded index may name
+    different content now — deleting on it would destroy a document the user kept, which is the
+    one direction worse than leaking an index entry.
+
+    With the fix's forward read removed this fails in the dangerous direction: `cleanup` performs
+    the delete, and `index.deleted == [7]` is a real destroy of a live document.
+    """
+    seed_reference(store, papra, kreuzakt_id=None, deleted=True)
+    original_mark = store.ledger_mark_deleted
+
+    def bind_stale_then_mark(**kwargs):
+        # Bound to an id the current index no longer means, then marked. `bump_generation` is what
+        # makes an integer stale — a row stamped with an older generation is a row whose binding
+        # describes an index that has been destroyed — so the wedge bumps first and binds second.
+        store.bump_generation()
+        store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID,
+                                     kreuzakt_id=7, generation=store.get_generation() - 1)
+        return original_mark(**kwargs)
+
+    monkeypatch.setattr(store, "ledger_mark_deleted", bind_stale_then_mark)
+
+    result = await indexing.reconcile_deletions(store, papra, index)
+
+    assert (result.refs_marked, result.upstream_pending, result.stale_bindings) == (1, 0, 1)
+
+    cleanup = await indexing.run_cleanup(store, papra, index, now=due(store))
+
+    assert (cleanup.deleted, index.deleted) == (0, []), \
+        "a superseded integer was used to delete whatever now holds that id"
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "none", \
+        "a stale binding must not reach the durable queue"
