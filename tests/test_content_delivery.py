@@ -960,6 +960,55 @@ async def test_a_refusal_on_one_document_does_not_end_the_walk(store, fake_kz):
     assert store.ledger_get(ORG, "doc-001").repair_count == 0
 
 
+async def test_a_rebuilt_index_stops_the_pass_before_the_next_reference_of_its_page(
+        store, fake_kz, monkeypatch, caplog):
+    """An id from a destroyed index must not be asked of the index that replaced it.
+
+    The pass reads the epoch once, then walks pages of references stamped with it. A rebuild
+    that lands mid-page therefore leaves the walk holding ids from an index that no longer
+    exists, and the next `kz.get_document(kreuzakt_id)` is asked of whatever answers now —
+    ids restart at 1 on a restore, so the answer describes some other document. Nothing is
+    destroyed by that: `deliver_content` fences on the epoch, which is what
+    `test_a_rebuild_mid_pass_repairs_nothing_and_invents_no_second_writer` pins. What that
+    fence does not cover is the branch that needs no write: when the foreign text happens to
+    equal what Papra holds, the equality branch records a delivery receipt for a comparison
+    that was never made against this document, and the pass then reports counts for an epoch
+    that has been destroyed.
+
+    So the epoch is re-read before each reference's two reads, and a moved epoch ends the
+    pass — `ledger --reindex-all` has scheduled every one of those documents again already.
+    Red before that: `papra.get_calls == 2` and `doc-002` came back with a `delivered_sha`
+    written from a document that was not it.
+    """
+    caplog.set_level(logging.ERROR, logger="papra_suite.indexing")
+    # Both references arrive in the page the pass is holding when the rebuild lands.
+    monkeypatch.setattr(indexing, "VERIFY_PAGE_SIZE", 2)
+    open_gate(store)
+    papra = FakePapra()
+    for document_id in ("doc-001", "doc-002"):
+        seed_ref(store, document_id=document_id)
+        add_papra_document(papra, document_id, content=KZ_TEXT)   # both already converged
+    fake_kz.document = kz_doc()
+
+    real_get = papra.get_document
+
+    async def get_document_with_a_rebuild_inside_it(org, document_id):
+        document = await real_get(org, document_id)
+        if document_id == "doc-001":
+            store.bump_generation()     # `ledger --invalidate` lands mid-flight
+        return document
+
+    monkeypatch.setattr(papra, "get_document", get_document_with_a_rebuild_inside_it)
+
+    result = await verify_once(store, papra, fake_kz)
+
+    assert papra.get_calls == 1, "the pass read the next reference after the index was rebuilt"
+    assert result.scanned == 1
+    assert store.ledger_get(ORG, "doc-002").delivered_sha is None, (
+        "a delivery receipt was recorded from a comparison against a different document")
+    assert "epoch 1" in caplog.text and "epoch 2" in caplog.text
+
+
 async def test_a_malformed_index_side_id_costs_one_document_not_the_corpus(store, fake_kz):
     """The sibling of the test above, arriving through the other side of the pass.
 

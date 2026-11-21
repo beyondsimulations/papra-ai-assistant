@@ -1187,6 +1187,15 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
     recorded; it is still counted `diverged`, because at the moment we read it the two sides
     did disagree; and the repair budget is untouched, because these are different faults and
     an operator reading `suppressed` is looking for a second writer, not for a refusal.
+
+    **The epoch is re-read for every reference.** Read once at the top, the pass would keep
+    walking after a rebuild landed mid-page, and the integers in that page belong to the index
+    that was destroyed — a restore restarts ids at 1, so the next read is answered about some
+    other document. `deliver_content` fences the repair, so no text is written from such a
+    comparison; what survives the fence is the equality branch's delivery receipt, and a report
+    that counts a dead epoch. So the walk stops and writes one ERROR line naming both epochs.
+    A rebuild that lands *between* passes needs none of this: the page query is
+    generation-scoped, which is what `test_wrong_generation_row_is_not_repaired` pins.
     """
     if not store.settings_flag("index_content_delivery"):
         # Not an error, and not a read either: a gate that queries first and refuses second
@@ -1202,7 +1211,25 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
                                            limit=VERIFY_PAGE_SIZE)
         if not refs:
             break
-        for ref in refs:
+        for position, ref in enumerate(refs):
+            # The epoch is re-read for every reference rather than trusted from the top of the
+            # pass, because everything between two references is `await`, and a rebuild landing
+            # in one of them changes what the integers in this page mean. Kreuzakt ids restart
+            # at 1 on a restore, so the next `kz.get_document(ref.kreuzakt_id)` would be
+            # answered by the new index about a different document. The repair is fenced (see
+            # `deliver_content`), but the equality branch needs no fence to do damage: it would
+            # record a delivery receipt for a comparison that was never made against this
+            # document. One local read per reference, against the two network reads below it.
+            live_generation = store.get_generation()
+            if live_generation != generation:
+                logger.error(
+                    "verification pass stopping: the index was rebuilt while it ran (the pass "
+                    "started at epoch %d, the index is now epoch %d); the remaining %d "
+                    "reference(s) of this page name an index that no longer exists, so they are "
+                    "neither read nor compared. Those rows are eligible for re-index from Papra's "
+                    "bytes, which is the rebuild's own path.",
+                    generation, live_generation, len(refs) - position)
+                return VerifyResult(**counts)
             counts["scanned"] += 1
             try:
                 papra_document = await papra.get_document(ref.papra_org_id,
