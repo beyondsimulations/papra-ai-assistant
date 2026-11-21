@@ -1,0 +1,311 @@
+# Next actions, step by step
+
+Operational companion to `2026-11-20-post-batch-review.md` (the findings) and
+`2026-11-20-atlas-cutover.md` (the cutover itself). This file is the ordered list of *moves*, with the
+command, the expected output, and the condition to stop on. Written at `03dfb8a`.
+
+Every `papra-suite` command below is **inside the container's environment** (`docker exec`, or the
+Dokploy console). `PAPRA_MCP_HOST` and `PAPRA_MCP_URL` are environment variables and the listener flag
+is a shared `settings` row, so the same command run from a host shell can describe a different
+deployment than the one that will start.
+
+## Phase A — operator, on atlas, no code required
+
+A1 and A2 gate later steps; neither blocks Phase B. Do them first because they are the only steps that
+need a human and a machine you are not sitting at.
+
+### A1. Back up, and prove one restore
+
+**Why.** Steps 1-4 write into Papra's `content`. Step 5 deletes the code that could write the old way.
+Deleting a fallback is only safe when you hold a copy of what the fallback produced.
+
+1. Papra's database. Whatever engine Papra uses, take a consistent copy and record its size:
+
+   ```bash
+   docker exec papra-ai-assistant-papra-1 sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' \
+     | gzip > /backup/papra-$(date +%F).sql.gz
+   ls -l /backup/papra-$(date +%F).sql.gz
+   ```
+
+   (ATLAS: confirm the container name and that it is Postgres before trusting this line — check
+   `docker inspect papra-ai-assistant-papra-1 --format '{{json .Config.Env}}' | tr ',' '\n' | grep -i
+   -E 'postgres|db'`.)
+
+2. The suite's own ledger. `VACUUM INTO` must be run through the `sqlite3` **CLI** — the Python API
+   will not do it, because `execute()` runs a single statement and autocommits nothing, so
+   `conn.execute("VACUUM INTO ...")` on a connection that has done no DML writes nothing at all (I hit
+   this writing the instruction below).
+
+   ```bash
+   docker exec <suite-container> sqlite3 /data/state.db \
+     "VACUUM INTO '/tmp/state-$(date +%F).db'"
+   docker cp <suite-container>:/tmp/state-<date>.db /backup/
+   ```
+
+   If the image has no `sqlite3` binary, stop `serve` and copy the file plus its `-wal`/`-shm` partners.
+
+3. The Kreuzakt config you set in Step 0.3 (`OMLX_*`). Copy it somewhere that is not the Dokploy
+   screen.
+
+**Expect** three artifacts in `/backup`, non-zero bytes, with a date in the name.
+
+**Prove the restore — this is the step people skip.** Restore the Papra dump into a *scratch* database
+and read one document back out of it:
+
+```bash
+# replace the <placeholders>; the shape is what matters
+gunzip -c /backup/papra-<date>.sql.gz | docker exec -i <scratch-pg> psql -U <user> -d <scratch-db>
+docker exec <scratch-pg> psql -U <user> -d <scratch-db> -c \
+  'select count(*) from documents; select id, name, length(content) from documents limit 5;'
+```
+
+```bash
+sqlite3 /backup/state-<date>.db 'select count(*) from index_ledger; select key, value from settings;'
+```
+
+**Stop here if** the restore does not answer with real row counts. Do not continue to any step that
+writes.
+
+### A2. Measure what `tailscale serve` forwards (runbook Step 0b)
+
+**Why.** The listener judges `Host` and `Origin` **before** it looks at your token. Wrong host is `421`
+and it never reaches authentication — which is the anti-DNS-rebinding defence *and* the way to lock
+yourself out, because what the listener sees is a property of your proxy, not of what you typed.
+
+1. On atlas, as the user and on the tailnet the listener will use:
+
+   ```bash
+   python3 docs/superpowers/probes/2026-11-20-tailscale-headers/echo_headers.py
+   ```
+
+   It listens on `127.0.0.1:8765` and prints Host, Origin, every `X-Forwarded-*`, the rest, and the
+   peer address. It is stdlib-only. (The MCP listener's default port is also 8765 — never run both.)
+
+2. Point `tailscale serve` at `127.0.0.1:8765` and send it, at minimum:
+   - an unauthenticated `GET` from the tailnet;
+   - an MCP-shaped authenticated `POST` (`Content-Type: application/json`, an `Accept` of
+     `application/json, text/event-stream`) — `mcp_call.py` in the same directory does this;
+   - one request with a browser-like `Origin`.
+
+3. Fill the table the script prints. Record, per request: `Host`, `Origin`, and whether
+   `X-Forwarded-Proto` arrives at all.
+
+**Expect** one of two answers, both fine to proceed with: the public name in `Host` (nothing further
+needed), or `127.0.0.1:8765` (then the listener must be told to accept that, and `--allow-nonloopback`
+becomes a decision you make deliberately).
+
+**Stop here if** `Host` arrives as something neither of those. Enabling the listener then produces one
+that answers nothing and looks dead.
+
+### A3. Census the corpus for the one thing the census measures
+
+```bash
+.venv/bin/python scripts/text_layer_census.py --per-bucket 30 --top-band-pt 45
+```
+
+It classifies the **top band of pages that already have a text layer**, so you learn how many
+"has text" PDFs really have usable text. It is read-only against Papra.
+
+**Note what it cannot do:** it never compares Papra's current text length against what Kreuzakt would
+write, so **it cannot tell you whether the shrink gate should stay `refuse`**. Do not run it expecting
+that answer; see C1 below.
+
+---
+
+## Phase B — code, in a fresh session with one writer
+
+Work off a new worktree so no reviewer or second agent ever reads a file you are mutating:
+
+```bash
+cd ~/development/beyondsimulations/papra-ai-assistant
+git worktree add .worktrees/review-fixes -b review-fixes 03dfb8a
+cd .worktrees/review-fixes
+cp -R ../kreuzakt-index-bridge/.venv .venv        # or: make install-uv
+make lint && make test-unit                        # must be clean before you start
+```
+
+**Three rules for this phase.** (1) Mutation experiments happen on a copy in `/tmp`, never in a tree
+another process reads — restore with `cp`, verify with `cmp -s`, never with `git checkout --`.
+(2) Every fix gets its own commit. (3) No bulk rewrapper: prose is written whole and wrapped at
+assignment time, or edited by hand one site at a time.
+
+### B1 — stop losing text (F1, F2, T1)
+
+**F1 — the legacy OCR worker writes `content` ungated** (`pipeline.py:250`).
+
+1. Give `run_ocr_job` the store: `async def run_ocr_job(papra, ocr_llm, job, *, config, store)`.
+2. Refuse the claim when the bridge owns the column, mirroring `run_title_job` at `:311`:
+
+   ```python
+   if store.settings_flag("index_content_delivery"):
+       logger.info("ocr job skipped: papra=%s job=%s - Papra's text belongs to the index "
+                   "bridge while index_content_delivery is on", job.document_id, job.id)
+       return None
+   ```
+
+   **Return `None`, not `""`.** `worker_loop:815-817` does `if isinstance(result, str):
+   on_job_done(store, job, ocr_result=result)` — an empty string is a string, so it would enqueue a
+   title job for text that was never read. Row still ends `done`, so the drain in Step 1.1 reaches
+   zero.
+3. Re-check the same flag **immediately before** the PATCH: a job that started before the handover and
+   finishes after it must not write.
+4. Guard emptiness before the PATCH with `indexing.extraction_is_empty(markdown)`. `assemble_markdown`
+   is `"\n\n".join(...)`, so an endpoint answering `200 content:""` yields `"\n\n"` — truthy, and it
+   overwrites a year of OCR.
+
+**F2 — the gate reads "Papra did not tell me" as "Papra holds nothing"** (`indexing.py:575`).
+
+First measure, then decide. The cheap, honest probe is the live Papra API itself — for an extracted
+document and a not-yet-extracted one, check whether the key is **absent**, **null**, or **empty**:
+
+```bash
+# replace the <placeholders> first
+for id in <extracted-doc> <never-extracted-doc>; do
+  curl -s -H "Authorization: Bearer $PAPRA_API_KEY" \
+    "$PAPRA_BASE_URL/api/organizations/$ORG/documents/$id" -o /tmp/doc.json
+  .venv/bin/python - <<'PROBE'
+import json
+d = json.load(open("/tmp/doc.json"))
+print("ABSENT" if "content" not in d else "present",
+      type(d.get("content")).__name__, len(d.get("content") or ""))
+PROBE
+done
+```
+
+The three states read as `present str N`, `ABSENT NoneType 0`, `present NoneType 0` — verified against
+hand-made payloads, which is the distinction the fix turns on.
+
+(ATLAS: real document ids. Record the three values for both cases.) Then split the two cases
+deliberately: absent or non-`str` is *unreadable* → `IndexFailed`, no PATCH, no receipt; present and
+empty is *fillable* → the current behaviour. A blanket refusal on missing would disable the very first
+fill, which is the feature.
+
+**T1 — `fill_only` has no behavioural coverage.** Deleting the branch leaves 1,618 tests green because
+the test literal is 980 chars against a 5,600-char baseline whose refuse threshold is 2,800.
+
+New test in `tests/test_content_delivery.py`: `held=DEGRADED_TEXT` (560), `new=FULL_TEXT` (5,600),
+`policy="fill_only"` → assert `SKIPPED_SHRINK`, `fake_papra.patched == []`, column unchanged.
+`refuse` would *deliver* that pair, so the assertion discriminates.
+
+**Acceptance test for B1 (run all three, keep the output):**
+
+```bash
+make lint && make test-unit && make test-integration
+```
+
+```
+All checks passed!
+1,618 passed   (plus your new tests)
+52 passed
+```
+
+Then prove the new tests are real by mutating a `/tmp` copy:
+
+| mutation | must produce |
+|---|---|
+| delete the `SHRINK_POLICY_FILL_ONLY` branch | your new `fill_only` test **fails** |
+| `if store.settings_flag("index_content_delivery"):` → `if False:` in `run_ocr_job` | the new claim-time test fails |
+| `papra_content = current.get("content") or ""` → the old form | the new missing-key test fails |
+
+If a mutation leaves the suite green, the test is decoration; rewrite it before committing.
+
+### B2 — `_apply_mark` must decide from what it was handed (F3)
+
+`indexing.py:2158` branches on `ref.kreuzakt_id`, a snapshot taken at `:2593` before up to 20 Papra
+awaits, instead of the `(id, remaining, generation)` the mark transaction returned at `:2156`. Branch
+on the triple (`id > 0 and remaining == 0` → queue; `id > 0` → unbind), keep `ref.kreuzakt_id` for the
+log line only. Test the case where the row was unbound in the snapshot and bound at mark time, and
+assert the **disposition** — a cleanup debt exists and the delete eventually happens — not the returned
+string.
+
+### B3 — fence the metadata write (F4). Must land before Step 2.
+
+`deliver_metadata` (`indexing.py:850`) takes no `generation`, so nothing on that path compares the
+epoch `kz_doc` came from before the PATCH at `:997`. Carry the generation belonging to the fetched
+document (do not fetch a fresh one and stamp old evidence with it), re-read immediately before the
+write as `deliver_content:595` does, stop `metadata_cli._walk` when the epoch moves — it already stops
+when a gate closes — and cover both the CLI and the worker caller.
+
+Say what the fence does **not** do in the comment: no `await` between check and write means one event
+loop cannot interleave, not that another process cannot commit in between (`store.py:650`
+`check_same_thread=False`, `:663` WAL). Narrowing, not atomicity.
+
+### B4 — the claims, then hygiene (F5-F9, S1-S9, T2, T3)
+
+Order inside this step is not cosmetic:
+
+1. **S9 first: rejoin the `#:` markers** in `mcp_server.py` / `mcp_tokens.py`, run the gates, commit.
+2. **Then** delete the four blank lines that detach them. Gates, commit.
+
+   That split is exactly where the last repair went wrong — `3b923e8` rejoined the sentences and left
+   the blocks detached, so its message overstated its diff.
+3. Then F6/F7/F8/F9 and S1-S8: code where the doc was right, doc where the code is right, and say what
+   is *not* guaranteed. Verify every claim by re-running it, not by reasoning about the code — T2 is
+   what happens when you reason.
+4. F10, S3, S4, P2, P6 only where the file is already open.
+
+**Do not** do in this phase: delete `contacted`, shorten `_check_exit_code`'s comment, merge the two
+middlewares, rename `SKIPPED_SHRINK`, replace the watermark regex with `strptime`, delete `if
+limit <= 0`, add a `cleanup_reason` column, or add a page ceiling to `_walk_org_refs`. The reasons are
+in the review document, section "Refused, with the reason that matters".
+
+---
+
+## Phase C — decisions, with a recommendation for each
+
+**C1. Shrink policy.** Keep `refuse`. It is corpus-wide (`store.py:107`, one row for four buckets),
+the census cannot inform it, and relaxing it is the irreversible direction. Get the evidence instead
+from Step 1.3: run the 20-document rehearsal and read `refused=` and the `last=org/doc` suffix on
+`papra-suite check`. Twenty documents is a measurement; the census would be a guess.
+
+**C2. Two `serve` processes on one `DATA_DIR`.** Document it as unsupported topology. The code reason
+is in the review (F1's analysis): loop existence is the only guard on the unguarded writer, loops are
+per-process and the DB is shared, and `check` computes the writer state from its own config so it
+cannot see the other process. A lock is a larger change than the hazard deserves for a one-operator
+system.
+
+**C3. `_walk_org_refs` page ceiling.** Leave it. This pass infers deletion from absence, so a ceiling
+that truncates corrupts the inference; a stuck walk is loud, a short one is silent. Revisit only if the
+corpus grows enough for a real hang to matter.
+
+**C4. `cleanup_reason` column.** New schema on a store that has never been backed up. Revisit after A1
+and only if the log line stops being enough.
+
+**C5. The push.** `origin/main` stays at `b8b7c17` until Phase D reaches Step 3 green. `main` locally
+is at `a7138e2`; the review doc is on the branch at `03dfb8a`.
+
+---
+
+## Phase D — the cutover, gated (see the cutover runbook for the reasoning)
+
+| # | action | gate |
+|---|---|---|
+| 0 | Step 0 preflight: pinned images, the volume, `OMLX_*`, `DOCUMENTS_OCR_LANGUAGES=deu,eng`, size ceiling, queue baseline (`ledger --status`) | nothing writes before this is recorded |
+| 0b | A2 above | listener stays disabled until measured |
+| 1 | drain the legacy `ocr` queue, then `index_content_delivery` on for **one** bucket, backfill 20 (`backfill --org-id <one> --limit 20 --dry-run`, then without `--dry-run`), read those 20 in Papra **in German**, check one digital PDF's top band, read `extraction-empty` and `refused=` | **B1 merged.** Rollback is one flag — but read Step 1.7 first: the flag does not undo what was written |
+| 2 | drain the title queue, `index_metadata_delivery` on, then the read-only ownership audit | **B3 merged** |
+| 3 | finish all buckets, prove the search, record the spec §9 measurement | Step 1-2 clean |
+| 4 | the rebuild drill: one document, from Papra's bytes | — |
+| 5 | delete the workers | **A1 done and restore proven** |
+| 6 | open the listener: `papra-suite mcp --enable`, `mcp-token --create --label <device> --org-id …` (or `--all-buckets`), `--allow-nonloopback` only if A2 says the Host survives the proxy | **A2 done**, and `check` must exit 0 inside the container's environment |
+
+`papra-suite check` exits **2** when the configuration cannot run as written — including "listener
+enabled but it would be refused" — so a `check && restart` chain that skips Step 0b stops on purpose.
+That is intended; run Step 0b rather than removing the `&&`.
+
+Between every step: `papra-suite check` and `papra-suite ledger --status`, output pasted into the log,
+with the exit code.
+
+---
+
+## If something goes wrong
+
+- **A delivery looks wrong.** `index_content_delivery` off, restart. Text already written stays
+  written — that is what A1 is for.
+- **Search misses something.** `papra-suite ledger --status`, then `check`: `stale`,
+  `cleanup-pending`, `skipped`, `refused=` each name a different failure. Do not "repair" by re-running
+  with a different flag.
+- **A refusal you disagree with.** `check`'s `content shrink:` line ends with the document it refused,
+  so the first thing you look at is a document, not a statistic.
+- **Anything in Phase B that will not go green with a mutation.** The test is wrong, not the code. Stop
+  and say so rather than committing a green suite that cannot fail.
