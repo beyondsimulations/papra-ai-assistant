@@ -306,15 +306,37 @@ has never been backed up is the wrong order of operations. Today the reason is e
 per voided intent (`cleanup skipped papra=<org>/<doc>:`, tail names which case) and
 `papra-suite ledger --status` prints the count. Revisit if that line stops being enough in practice.
 
-**C5. The push — DECIDED: held.** `origin/main` stays at `b8b7c17` until Phase D reaches Step 3
-green. Local `main` is at `a7138e2` and is an ancestor of `review-fixes`, so integration is a
-fast-forward when it happens; the review doc is on the branch at `03dfb8a`.
-**Open sub-question, the only one left in this file: who runs that push, you or me.** One
-fast-forward and one `git push`, nothing else differs — say which and it gets written here.
+**C5. The push — DECIDED: held, and the operator runs it.** `origin/main` stays at `b8b7c17` until
+Phase D reaches Step 3 green. Local `main` is at `a7138e2` and is an ancestor of `review-fixes`, so
+integration is a fast-forward when it happens; the review doc is on the branch at `03dfb8a`. This is
+the assigned owner, not a default: pushing `main` is outside what this session does, so the step
+below is written for you to run rather than to approve.
+
+```bash
+# Only after Step 3 is green and its output is pasted into the log, from the checkout:
+git switch main
+git merge --ff-only review-fixes    # refuses outright if it has stopped being a fast-forward
+git log --oneline -1                # expect the fix-branch tip at the time you read this
+git push origin main
+```
+
+Nothing before Step 3 needs the push, and nothing about the stack depends on it: atlas runs whatever
+you deploy from whatever ref you deploy, so the push is the record, not the release.
 
 ---
 
 ## Phase D — the cutover, gated (see the cutover runbook for the reasoning)
+
+**Check the ref you deploy, not the ref you merged into.** Two gates below name commits — "B1 merged"
+for Step 1, "B3 merged" for Step 2 — and both are true of `review-fixes` (tip `fd0e827`). They are
+**not** true of the branch the cutover runbook names for deployment: `kreuzakt-index-bridge` sits at
+`1951595` with 24 commits missing from it at writing, the earliest being `9759018` (B1). Measured, not
+inferred: `git merge-base --is-ancestor 9759018 kreuzakt-index-bridge` is false, and so is the same
+question about `1d303c9` (B3). Deploying the named branch as written would run Step 1 on the writer
+that can shorten Papra's text with no gate and no counter, while the checklist says the gate is met.
+So Step 0 deploys a ref containing the fix chain (`review-fixes`, or `main` once C5's push has
+happened), and the Step 0.1 `--help` check in the cutover runbook is what catches any difference in
+command surface between that build and the one the runbook was written against.
 
 | # | action | gate |
 |---|---|---|

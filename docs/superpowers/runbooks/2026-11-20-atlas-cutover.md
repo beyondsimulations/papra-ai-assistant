@@ -14,7 +14,9 @@ of which can be reversed.
 **Build.** `papra-suite` at the HEAD this runbook was written against (branch
 `kreuzakt-index-bridge`). Every `papra-suite …` command below was read out of that build's own
 `--help` output; the capture is quoted in
-`.superpowers/sdd/2026-11-17-kreuzakt-index-bridge/task-16-runbook-report.md`. If a command is not
+`.superpowers/sdd/2026-11-17-kreuzakt-index-bridge/task-16-runbook-report.md`. That branch is not
+what Step 0.1 deploys — see the ref check there — so the `--help` comparison in Step 0 is what tells
+you whether the newer build's command surface differs from what this file quotes. If a command is not
 in `--help`, it is not in this file — and if your screen and this file disagree, the screen is
 right: stop and report the difference rather than improvising a flag.
 
@@ -72,10 +74,15 @@ cutover turns every later symptom into "did they change it, or did we?".
 
 **Do**
 
-- Deploy the suite at this branch's HEAD into the `papra-suite` Dokploy service (ATLAS — verify on
-  the box: which service, which build path, whether the install step uses
+- Deploy the suite at a ref that **contains the review-fix chain** into the `papra-suite` Dokploy
+  service. "This branch's HEAD" is not enough, and the two are different today: the chain lives on
+  `review-fixes` (`fd0e827` at writing), while `kreuzakt-index-bridge` sits at `1951595` without
+  `9759018` (B1, the gate Step 1 asserts) or `1d303c9` (B3, Step 2's). Verify the ref on the box
+  rather than trusting the service's name:
+  `git -C <build path> merge-base --is-ancestor 9759018 HEAD && echo has B1 || echo MISSING B1`.
+  (ATLAS — also verify which service, which build path, and whether the install step uses
   `requirements-prod.lock.txt` — `mcp==2.3.0` is a new direct dependency, and an install that
-  reads only `requirements.txt` will produce a `serve` that cannot answer MCP at all).
+  reads only `requirements.txt` will produce a `serve` that cannot answer MCP at all.)
 - Add the `kreuzakt` service from the README's production snippet to the **`papra-suite` stack,
   not Papra's**, with the `ports:` key absent, `platform: linux/amd64`, `kreuzakt-data:/data`, and
   the suite on the same `indexnet`.
