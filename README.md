@@ -502,6 +502,26 @@ Three things this shape depends on, all of them cheap to get wrong:
   original and its own queue; the documents and the index ledger live in Papra and in
   `state.db`. Losing the volume costs VLM minutes to rebuild, nothing else.
 
+### One `serve` per `DATA_DIR`
+
+Two `serve` processes over one `DATA_DIR` is an **unsupported topology**, and the reason is
+seeded state rather than corruption. `serve` writes the shared policy rows —
+`index_content_delivery`, `index_metadata_delivery`, `legacy_workers`, and the two content-shrink
+rows — out of **its own** environment on every start (`_sync_settings_from_config`,
+`papra_suite/pipeline.py:614`, called once from the startup path at `:405`). So the two processes
+share one set of rows and whichever started last decides what the other obeys: measured 2026-11-21,
+rows hand-edited to `allow` and `0.10` read back `refuse` and `0.5` after one start with the default
+environment. `check` will not tell you a second process exists — its `content writer:` line is
+computed from its own `config.legacy_workers` (`papra_suite/__main__.py:453`), so it reports the
+policy it was configured with, not the one in force across the directory.
+
+What is *not* the hazard, so nobody hunts for it in the wrong place: claiming is atomic across
+processes (`UPDATE jobs SET status = 'running' … WHERE id = ? AND status = 'pending'` with the
+rowcount deciding, `papra_suite/store.py:1174-1184`) and `bump_generation` runs under
+`BEGIN IMMEDIATE`. A second process does not corrupt the queue or the generation; the realistic way
+to reach this state at all is `docker compose up` twice with different environment, which is why the
+answer is a written rule and not a lock.
+
 ### Publishing the index to an agent
 
 `papra-suite serve` can also answer the Model Context Protocol over Streamable HTTP, so an

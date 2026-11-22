@@ -271,26 +271,46 @@ in the review document, section "Refused, with the reason that matters".
 
 ## Phase C — decisions, with a recommendation for each
 
-**C1. Shrink policy.** Keep `refuse`. It is corpus-wide (`store.py:107`, one row for four buckets),
-the census cannot inform it, and relaxing it is the irreversible direction. Get the evidence instead
-from Step 1.3: run the 20-document rehearsal and read `refused=` and the `last=org/doc` suffix on
-`papra-suite check`. Twenty documents is a measurement; the census would be a guess.
+**All five answered on 2026-11-21.** Recorded as decided, with the reason that carried each one, so a
+later session argues with the reason instead of re-deriving it. One correction is included: the C2
+paragraph this file first had justified the rule by calling the legacy content writer ungated, which
+described the code **before `9759018`** and stopped being true there. The re-derived reason is below
+and in the README (`### One serve per DATA_DIR`).
 
-**C2. Two `serve` processes on one `DATA_DIR`.** Document it as unsupported topology. The code reason
-is in the review (F1's analysis): loop existence is the only guard on the unguarded writer, loops are
-per-process and the DB is shared, and `check` computes the writer state from its own config so it
-cannot see the other process. A lock is a larger change than the hazard deserves for a one-operator
-system.
+**C1. Shrink policy — DECIDED: keep `refuse`.** It is corpus-wide (`store.py:107`, one row for four
+buckets), the census cannot inform it, and relaxing it is the irreversible direction. The evidence
+comes from Step 1.3: run the 20-document rehearsal and read `refused=` with the `last=org/doc` suffix
+on `papra-suite check`. Twenty documents is a measurement; the census would be a guess. Trying
+`allow` for one run needs no code change and no permanent decision, because `serve` re-seeds both
+rows from the environment (README, the `content shrink:` bullet) — a hand-edited row is a
+one-process experiment on purpose.
 
-**C3. `_walk_org_refs` page ceiling.** Leave it. This pass infers deletion from absence, so a ceiling
-that truncates corrupts the inference; a stuck walk is loud, a short one is silent. Revisit only if the
-corpus grows enough for a real hang to matter.
+**C2. Two `serve` processes on one `DATA_DIR` — DECIDED: unsupported, now written down.** The reason
+is seeded state, not a racy writer. `serve` writes `index_content_delivery`,
+`index_metadata_delivery`, `legacy_workers` and both shrink rows from *its own* environment on every
+start (`pipeline.py:614` `_sync_settings_from_config`, called from the startup path at `:405`), so
+the last process to start decides the policy the others obey — measured 2026-11-21: rows hand-edited
+to `allow` / `0.10` read back `refuse` / `0.5` after one start with the default environment. And
+`check` cannot see the second process, because its `content writer:` line is computed from its own
+`config.legacy_workers` (`__main__.py:453`). What this is *not*: the queue is safe across processes
+— claiming is `UPDATE … WHERE id = ? AND status = 'pending'` with the rowcount deciding
+(`store.py:1174-1184`) and `bump_generation` takes `BEGIN IMMEDIATE`. Policy and visibility, not
+corruption, which is why the mitigation is a paragraph rather than a lock.
 
-**C4. `cleanup_reason` column.** New schema on a store that has never been backed up. Revisit after A1
-and only if the log line stops being enough.
+**C3. `_walk_org_refs` page ceiling — DECIDED: leave it.** This pass infers deletion from absence, so
+a ceiling that truncates corrupts the inference; a stuck walk is loud and a short one is silent. At
+1,183 PDFs a hang is not a live risk. Revisit only if the corpus grows enough for one to be.
 
-**C5. The push.** `origin/main` stays at `b8b7c17` until Phase D reaches Step 3 green. `main` locally
-is at `a7138e2`; the review doc is on the branch at `03dfb8a`.
+**C4. `cleanup_reason` column — DECIDED: deferred, and not before A1.** New schema on a store that
+has never been backed up is the wrong order of operations. Today the reason is exactly one INFO line
+per voided intent (`cleanup skipped papra=<org>/<doc>:`, tail names which case) and
+`papra-suite ledger --status` prints the count. Revisit if that line stops being enough in practice.
+
+**C5. The push — DECIDED: held.** `origin/main` stays at `b8b7c17` until Phase D reaches Step 3
+green. Local `main` is at `a7138e2` and is an ancestor of `review-fixes`, so integration is a
+fast-forward when it happens; the review doc is on the branch at `03dfb8a`.
+**Open sub-question, the only one left in this file: who runs that push, you or me.** One
+fast-forward and one `git push`, nothing else differs — say which and it gets written here.
 
 ---
 
