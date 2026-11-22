@@ -87,6 +87,20 @@ cutover turns every later symptom into "did they change it, or did we?".
   not Papra's**, with the `ports:` key absent, `platform: linux/amd64`, `kreuzakt-data:/data`, and
   the suite on the same `indexnet`.
 - Set `PAPRA_KREUZAKT_URL=http://kreuzakt:3000` in the `papra-suite` environment.
+- List the `serve` processes and **read the list** — there must be exactly one line:
+
+  ```bash
+  ps -eo pid,args | grep "papra_suite" | grep -v grep
+  ```
+
+  Two processes over one `DATA_DIR` share one set of policy rows, and those rows are seeded from
+  the environment of whichever started last, so a `serve` started outside the deploy does not
+  merely run different flags — it rewrites the running one's. `check` cannot reveal this, because its
+  `content writer:` line is computed from its own config. Read the list rather than piping to
+  `grep -c`: measured on a dev box, `ps aux | grep -c "papra_suite serve"` printed **3 with nothing
+  running**, because the counting shell's own command line contained the pattern. Listing shows the
+  arguments too, which is how you see which `DATA_DIR` each process was given. Mechanism and limits:
+  README, "One `serve` per `DATA_DIR`".
 - With both delivery flags at `false` (or absent) and `PAPRA_LEGACY_WORKERS` at `true` (or absent),
   start both services.
 
