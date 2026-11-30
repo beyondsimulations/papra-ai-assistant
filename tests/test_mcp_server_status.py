@@ -114,7 +114,7 @@ class NoPapra:
     async def list_documents(self, org_id, **kwargs):
         raise AssertionError("index_status must not read papra")
 
-    async def download_file(self, org_id, document_id):
+    async def download_file(self, org_id, document_id, *, max_bytes=100 * 1024 * 1024):
         raise AssertionError("index_status must not read papra")
 
     async def list_tags(self, org_id):

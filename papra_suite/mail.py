@@ -11,10 +11,11 @@ import logging
 import re
 import sqlite3
 import ssl
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from email import message_from_bytes
 from email.header import decode_header, make_header
 from email.message import Message
+from uuid import uuid4
 
 from papra_suite.allowlist import (
     AMBIGUOUS_FROM,
@@ -30,7 +31,7 @@ from papra_suite.pipeline import (
     enqueue_ocr_job,
     legacy_writers_enabled,
 )
-from papra_suite.store import Mailbox, Org, Store
+from papra_suite.store import Mailbox, Org, Store, sanitize_event_text, validate_uid_boundary
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,14 @@ PDF_MAGIC = b"%PDF-"
 # remaining messages stay for the next poll (correct re-fetch semantics).
 MAX_MESSAGE_BYTES = 25 * 1024 * 1024
 MAX_POLL_BYTES = 100 * 1024 * 1024
+
+
+def has_credential_delimiter(value: str) -> bool:
+    """IMAP quoting does not escape CR/LF; NUL is not a valid command byte.
+
+    Do not strip or normalize credentials: Unicode and whitespace are preserved.
+    """
+    return any(c in value for c in "\r\n\x00")
 
 
 @dataclass
@@ -189,6 +198,14 @@ def dedup_hash(mailbox_id: str, message_id: str | None, filename: str, size: int
     return hashlib.sha256(basis.encode()).hexdigest()
 
 
+def content_dedup_hash(mailbox_id: str, message_id: str | None, filename: str,
+                       size: int, file_hash: str) -> str:
+    """Versioned key: legacy metadata alone must never authorize a skip."""
+    legacy_hash = dedup_hash(mailbox_id, message_id, filename, size)
+    basis = f"{legacy_hash}\x00{file_hash}"
+    return "v2:" + hashlib.sha256(basis.encode()).hexdigest()
+
+
 def compute_file_hash(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
@@ -218,6 +235,10 @@ class MailboxSession:
         self._imap: imaplib.IMAP4 | None = None
 
     def connect(self) -> None:
+        # Protect legacy/direct rows too, before any socket or TLS negotiation.
+        if (has_credential_delimiter(self._username)
+                or has_credential_delimiter(self._password)):
+            raise ValueError("invalid_imap_credentials")
         # Fail-closed on an unrecognized ssl_mode (legacy/hand-edited rows):
         # an unknown value must never silently fall through to plaintext
         # IMAP, which would send the credentials in cleartext.
@@ -239,17 +260,43 @@ class MailboxSession:
             )
         self._imap.login(self._username, self._password)
 
+    def probe_inbox_readonly(self) -> None:
+        """EXAMINE only: no UID reads, cursor changes or message mutations."""
+        status, _ = self._imap.select("INBOX", readonly=True)
+        if status != "OK":
+            raise imaplib.IMAP4.error("EXAMINE failed")
+
+    def read_activation_boundary(self) -> tuple[str, int]:
+        """EXAMINE metadata only, with no fallback epoch or message operations."""
+        self.probe_inbox_readonly()
+
+        epoch = self._read_uid_metadata("UIDVALIDITY")
+        next_value = self._read_uid_metadata("UIDNEXT")
+        uid_next = int(next_value)
+        validate_uid_boundary(epoch, uid_next)
+        return epoch, uid_next
+
+    def _read_uid_metadata(self, name: str) -> str:
+        response = self._imap.response(name)
+        if not isinstance(response, tuple) or len(response) != 2:
+            raise ValueError("invalid_uid_metadata")
+        kind, data = response
+        if (kind not in (name, "OK") or not isinstance(data, list) or len(data) != 1
+                or not isinstance(data[0], bytes)):
+            raise ValueError("invalid_uid_metadata")
+        match = re.fullmatch(rb"(?:" + name.encode("ascii") + rb" )?([1-9][0-9]{0,9})",
+                             data[0])
+        if match is None:
+            raise ValueError("invalid_uid_metadata")
+        value = match[1].decode("ascii")
+        validate_uid_boundary(value, 1)
+        return value
+
     def select_inbox(self) -> str:
         status, _ = self._imap.select("INBOX")
         if status != "OK":
             raise imaplib.IMAP4.error("select INBOX failed")
-        _, data = self._imap.response("UIDVALIDITY")
-        # data is [b'UIDVALIDITY <n>'] after select; be defensive: some servers
-        # (and imaplib versions) return None/empty — fall back to "0" rather
-        # than crash (Task 5's integration tests exercise the real path).
-        if not data or not data[0]:
-            return "0"
-        return data[0].decode().split()[-1]
+        return self._read_uid_metadata("UIDVALIDITY")
 
     def fetch_since(self, last_seen_uid: int | None, admit=None) -> FetchBatch:
         if last_seen_uid is None:
@@ -498,28 +545,75 @@ async def poll_mailbox_once(store: Store, client: PapraClient,
 
 async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox,
                              org: Org, *, allowlist: AllowList) -> PollResult:
+    result = PollResult()
+    try:
+        current = store.get_mailbox(mailbox.id)
+    except Exception:
+        result.error = "mailbox_preflight_read_failed"
+        return result
+    if current is None or current.org_id != org.id:
+        result.error = "mailbox_preflight_unavailable"
+        return result
+    mailbox = current
     SECRET_REGISTRY.add(mailbox.password)
+    if mailbox.epoch_block_reason or mailbox.epoch_verification_token:
+        result.ingestion_paused = True
+        result.error = mailbox.epoch_block_reason or "epoch_verification_interrupted"
+        return result
+    if mailbox.operator_paused or allowlist.paused or not mailbox.enabled:
+        result.ingestion_paused = True
+        logger.warning("ingest paused for mailbox %s: %s", mailbox.id, allowlist.describe())
+        return result
+    token = uuid4().hex
+    try:
+        if not store.arm_mailbox_verification(mailbox, token):
+            result.error = "mailbox_preflight_changed"
+            return result
+    except Exception:
+        result.error = "mailbox_preflight_write_failed"
+        return result
+    mailbox = replace(mailbox, epoch_verification_token=token)
     session = MailboxSession(
         host=mailbox.host, port=mailbox.port, username=mailbox.username,
         password=mailbox.password, ssl_mode=mailbox.ssl_mode,
     )
-    result = PollResult()
-    if allowlist.paused:
-        # No usable entry, so nothing about any message is decided — and an
-        # undecided gate must not fetch, ingest or RETIRE anything. Marking mail
-        # seen while the operator is still writing the configuration would
-        # quietly consume the inbox, which is the one thing this branch exists
-        # to prevent. It is deliberately not a poll failure either: a
-        # half-configured mailbox must not be disabled by the 3-strike path.
-        result.ingestion_paused = True
-        logger.warning("ingest paused for mailbox %s: %s", mailbox.id,
-                       allowlist.describe())
-        return result
+    verification_owned = True
+    epoch_hazard = False
     try:
         await asyncio.to_thread(session.connect)
-        uidvalidity = await asyncio.to_thread(session.select_inbox)
-        rescan = mailbox.uidvalidity is not None and mailbox.uidvalidity != uidvalidity
-        last_seen = None if (mailbox.last_seen_uid is None or rescan) else mailbox.last_seen_uid
+        observed = None
+        reason = None
+        try:
+            observed = await asyncio.to_thread(session.select_inbox)
+            validate_uid_boundary(observed, 1)
+        except ValueError:
+            observed = None
+            reason = "uidvalidity_invalid"
+        if reason is None and mailbox.uidvalidity is not None and mailbox.uidvalidity != observed:
+            reason = "uidvalidity_changed"
+        if reason is not None:
+            result.error = reason
+            result.ingestion_paused = True
+            epoch_hazard = True
+            persisted = False
+            try:
+                persisted = store.block_mailbox_epoch(mailbox, observed=observed, reason=reason)
+            except Exception:
+                pass
+            logger.error("epoch_hazard mailbox=%s reason=%s actual_block_persisted=%s; "
+                         "durable verification interlock retained", mailbox.id, reason, persisted)
+            await asyncio.to_thread(session.close)
+            return result
+        # A changed configuration/cursor must never be attached to this observation.
+        epoch_hazard = True  # a failed validation commit must leave the interlock in place
+        if not store.finish_mailbox_verification(mailbox, observed=observed):
+            result.error = "epoch_verification_commit_failed"
+            result.ingestion_paused = True
+            await asyncio.to_thread(session.close)
+            return result
+        verification_owned = False
+        uidvalidity = observed
+        last_seen = mailbox.last_seen_uid
         # Admission is handed to the fetch so a refused sender is decided on its
         # headers: the policy stays here, the transport stays in the session, and
         # what the session is told is a question about bytes, not a rule.
@@ -528,12 +622,23 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
     except Exception as error:  # noqa: BLE001 - the poller never crashes the loop
         result.error = str(error)
         await asyncio.to_thread(session.close)
-        _record_failure_quietly(store, mailbox.id, result.error)
+        if verification_owned:
+            # No epoch hazard: transport failure is retryable only if our CAS cleanup wins.
+            try:
+                if not epoch_hazard and store.finish_mailbox_verification(mailbox):
+                    verification_owned = False
+            except Exception:
+                pass
+        if verification_owned and epoch_hazard:
+            result.ingestion_paused = True
+            result.error = "epoch_verification_commit_failed"
+        if not verification_owned:
+            _record_failure_quietly(store, mailbox.id, result.error)
         return result
 
     seen_uids: list[int] = []
     delete_uids: list[int] = []
-    candidate_last_seen = mailbox.last_seen_uid if not rescan else None
+    candidate_last_seen = mailbox.last_seen_uid
     prefix_failed = False
 
     try:
@@ -624,7 +729,14 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
             had_pdfs = False
             for attachment in parsed.pdf_attachments:
                 had_pdfs = True
-                attachment_hash = dedup_hash(
+                file_hash = compute_file_hash(attachment.content)
+                attachment_hash = content_dedup_hash(
+                    mailbox.id, parsed.message_id, attachment.filename,
+                    len(attachment.content), file_hash,
+                )
+                # Inert compatibility writes only: never read metadata-only keys
+                # to decide whether these bytes have already been ingested.
+                legacy_hash = dedup_hash(
                     mailbox.id, parsed.message_id, attachment.filename, len(attachment.content)
                 )
                 if store.dedup_exists(attachment_hash):
@@ -643,6 +755,7 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
                         # ingest job: the sweep finds documents that already
                         # exist in Papra and were never ingested here.
                         store.add_dedup(attachment_hash)
+                        store.add_dedup(legacy_hash)
                         logger.info(
                             "attachment %s already ingested in papra (409)",
                             attachment.filename,
@@ -658,7 +771,6 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
                         detail=_upload_failure_detail(error),
                     )
                     continue
-                file_hash = compute_file_hash(attachment.content)
                 # Which queue an intake document enters is the writer handover, and
                 # `legacy_workers` selects it so that both remain reachable: the handover
                 # is `PAPRA_LEGACY_WORKERS=false` first, quiescence proven twice a minute
@@ -691,6 +803,7 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
                         mime="application/pdf", ingested_via="mail",
                     )
                 store.add_dedup(attachment_hash)
+                store.add_dedup(legacy_hash)
                 result.documents_uploaded += 1
             for name in parsed.skipped_attachments:
                 result.attachments_skipped += 1
@@ -737,7 +850,7 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
     # record success even for an empty poll: last_poll_at must refresh and
     # a previous error must clear; uid 0 means "nothing seen yet"
     # the fallback is always 0: this arm runs only when candidate_last_seen is
-    # None, i.e. on a rescan or when last_seen_uid was None — nothing to carry forward
+    # None on the first poll — nothing to carry forward
     last_seen = candidate_last_seen if candidate_last_seen is not None else 0
     _record_success_quietly(store, mailbox.id, last_seen_uid=last_seen, uidvalidity=uidvalidity)
     if result.senders_denied or result.malformed_senders:
@@ -814,9 +927,15 @@ def _record_success_quietly(store: Store, mailbox_id: str, *, last_seen_uid: int
 
 
 def _record_failure_quietly(store: Store, mailbox_id: str, error: str) -> None:
+    # Log every actual failure, not just failures of the error-state write.
+    # Redact before bounding so a truncated credential cannot escape the filter.
+    detail = sanitize_event_text(SECRET_REGISTRY.redact(error), limit=300)
+    safe_id = sanitize_event_text(SECRET_REGISTRY.redact(mailbox_id), limit=64)
+    logger.warning("mailbox %s poll failed: %s", safe_id, detail)
     try:
         store.record_poll_failure(mailbox_id, error)
     except (ValueError, sqlite3.Error) as record_error:
         # mailbox not persisted (unit fixtures) or the store is unavailable
         # (locked db, disk full): the poller's never-raises guarantee holds
-        logger.error("failed to record poll failure for mailbox %s: %s", mailbox_id, record_error)
+        logger.error("failed to record poll failure for mailbox %s: %s",
+                     safe_id, type(record_error).__name__)

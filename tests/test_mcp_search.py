@@ -276,7 +276,7 @@ class FakePapra:
     async def list_documents(self, org_id, **kwargs):
         raise AssertionError("these tools page kreuzakt, not papra")
 
-    async def download_file(self, org_id, document_id):
+    async def download_file(self, org_id, document_id, *, max_bytes=100 * 1024 * 1024):
         raise AssertionError("these tools never hand out bytes")
 
     async def list_tags(self, org_id):

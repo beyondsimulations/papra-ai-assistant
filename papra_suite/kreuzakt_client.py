@@ -50,6 +50,8 @@ from typing import Any
 
 import httpx
 
+from papra_suite.model_policy import require_reported_model_policy
+
 # `/api/queue` clamps `limit` to 100 and serves only the newest 100 rows; that is both
 # the biggest window there is and the whole window, which is why it is a constant
 # rather than a parameter a caller can raise.
@@ -350,6 +352,9 @@ class KreuzaktClient:
             base_url=base_url.rstrip("/"),
             timeout=timeout_s,
             transport=transport,
+            trust_env=False,
+            follow_redirects=False,
+            verify=True,
         )
 
     async def __aenter__(self) -> KreuzaktClient:
@@ -557,6 +562,7 @@ class KreuzaktClient:
         the collision suffix both rename the row under us, and the stored name is the
         only value guaranteed to be what the queue will report.
         """
+        await require_reported_model_policy(self)
         response = await self._request(
             "POST", "/api/upload",
             files={"files": (filename, content, "application/pdf")},
@@ -716,6 +722,7 @@ class KreuzaktClient:
         deterministic failure re-fails with identical text, so the attempt counter that
         bounds this lives in the job, not here.
         """
+        await require_reported_model_policy(self)
         await self._request("POST", f"/api/queue/{entry_id}/retry")
 
 

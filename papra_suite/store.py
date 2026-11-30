@@ -5,11 +5,17 @@ import sqlite3
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from papra_suite.model_policy import POLICY_REFUSAL_REASONS
+
 logger = logging.getLogger(__name__)
+
+DEFERRAL_REASONS = POLICY_REFUSAL_REASONS | {
+    "llm_unavailable", "papra_unavailable", "index_unavailable",
+}
 
 
 def _now() -> str:
@@ -412,12 +418,39 @@ def _migration_004_jobs_live_idempotency(conn) -> None:
     )
 
 
+def _migration_006_mailbox_success(conn: sqlite3.Connection) -> None:
+    # last_poll_at also stamped failures; no historical success can be inferred.
+    conn.execute("ALTER TABLE mailboxes ADD COLUMN last_success_at TEXT")
+    conn.execute("ALTER TABLE mailboxes ADD COLUMN last_poll_succeeded INTEGER")
+
+
+def _migration_007_operator_pause(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE mailboxes ADD COLUMN operator_paused INTEGER NOT NULL DEFAULT 0")
+
+
+def _migration_008_activation_boundary(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE mailboxes ADD COLUMN activated_at TEXT")
+    conn.execute("ALTER TABLE mailboxes ADD COLUMN activation_uidvalidity TEXT")
+    conn.execute("ALTER TABLE mailboxes ADD COLUMN activation_uid_next INTEGER")
+
+
+def _migration_009_epoch_block(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE mailboxes ADD COLUMN epoch_block_reason TEXT")
+    conn.execute("ALTER TABLE mailboxes ADD COLUMN epoch_block_observed TEXT")
+    conn.execute("ALTER TABLE mailboxes ADD COLUMN epoch_blocked_at TEXT")
+    conn.execute("ALTER TABLE mailboxes ADD COLUMN epoch_verification_token TEXT")
+
+
 MIGRATIONS = [
     _migration_001_initial,
     _migration_002_ingest_events,
     _migration_003_index_ledger,
     _migration_004_jobs_live_idempotency,
     _migration_005_delivery_refusals,
+    _migration_006_mailbox_success,
+    _migration_007_operator_pause,
+    _migration_008_activation_boundary,
+    _migration_009_epoch_block,
 ]
 
 # The closed set of outcomes worth recording. A sixth value must be added here
@@ -500,6 +533,41 @@ class Mailbox:
     last_poll_at: str | None
     last_error: str | None
     consecutive_failures: int
+    last_success_at: str | None = None
+    last_poll_succeeded: bool | None = None
+    operator_paused: bool = False
+    activated_at: str | None = None
+    activation_uidvalidity: str | None = None
+    activation_uid_next: int | None = None
+    epoch_block_reason: str | None = None
+    epoch_block_observed: str | None = None
+    epoch_blocked_at: str | None = None
+    epoch_verification_token: str | None = None
+
+
+def mailbox_activation_eligible(mailbox: Mailbox) -> bool:
+    """Only an untouched explicitly paused row may establish a first boundary."""
+    return (mailbox.operator_paused and not mailbox.enabled
+            and mailbox.activated_at is None
+            and mailbox.activation_uidvalidity is None
+            and mailbox.activation_uid_next is None
+            and mailbox.last_seen_uid is None and mailbox.uidvalidity is None
+            and mailbox.last_poll_at is None and mailbox.last_success_at is None
+            and mailbox.last_poll_succeeded is None and mailbox.last_error is None
+            and mailbox.consecutive_failures == 0
+            and mailbox.epoch_block_reason is None
+            and mailbox.epoch_block_observed is None and mailbox.epoch_blocked_at is None
+            and mailbox.epoch_verification_token is None)
+
+
+def validate_uid_boundary(uidvalidity: str, uid_next: int) -> None:
+    """Validate at the persistence boundary too; bools and Unicode digits are not UIDs."""
+    if (not isinstance(uidvalidity, str) or not uidvalidity.isascii()
+            or not uidvalidity.isdecimal() or uidvalidity.startswith("0")
+            or len(uidvalidity) > 10
+            or not 1 <= int(uidvalidity) <= 4294967295
+            or type(uid_next) is not int or not 1 <= uid_next <= 4294967295):
+        raise ValueError("invalid_activation_boundary")
 
 
 @dataclass
@@ -628,6 +696,17 @@ def _row_to_mailbox(row: sqlite3.Row) -> Mailbox:
         enabled=bool(row["enabled"]), last_seen_uid=row["last_seen_uid"],
         uidvalidity=row["uidvalidity"], last_poll_at=row["last_poll_at"],
         last_error=row["last_error"], consecutive_failures=row["consecutive_failures"],
+        operator_paused=bool(row["operator_paused"]),
+        activated_at=row["activated_at"],
+        activation_uidvalidity=row["activation_uidvalidity"],
+        activation_uid_next=row["activation_uid_next"],
+        epoch_block_reason=row["epoch_block_reason"],
+        epoch_block_observed=row["epoch_block_observed"],
+        epoch_blocked_at=row["epoch_blocked_at"],
+        epoch_verification_token=row["epoch_verification_token"],
+        last_success_at=row["last_success_at"],
+        last_poll_succeeded=(None if row["last_poll_succeeded"] is None
+                             else bool(row["last_poll_succeeded"])),
     )
 
 
@@ -686,39 +765,50 @@ class JobAlreadyQueuedError(ValueError):
 
 
 class Store:
-    def __init__(self, db_path: Path) -> None:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
+        if not read_only:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
         # Where this database is. The MCP listener needs it to open its own read-only connection to
         # the same file (`readers.LedgerReader`) rather than sharing this instance's write surface,
         # and a path read off the connection would be a `PRAGMA` for something this class already
         # knows. Read-only by convention: nothing here writes to it.
         self.db_path = db_path
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(
+            db_path.resolve().as_uri() + "?mode=ro" if read_only else db_path,
+            uri=read_only, check_same_thread=False,
+        )
         self._conn.row_factory = sqlite3.Row
         # Timestamp of the last recover_running_jobs() pass on this instance;
         # None until the first recovery, which reclaims every running job.
         self._last_recover_at: str | None = None
-        # Journal-mode changes do NOT honor busy_timeout: on a fresh (non-WAL)
-        # database, if another process holds a write lock, the WAL pragma
-        # fails immediately with "database is locked". Retry within a bounded
-        # window so racing constructors converge on WAL instead of dying
-        # with a raw traceback before migrate()'s race guard can run.
-        deadline = time.monotonic() + 30.0
-        while True:
-            try:
-                self._conn.execute("PRAGMA journal_mode=WAL")
-                break
-            except sqlite3.OperationalError as exc:
-                message = str(exc).lower()
-                if "locked" not in message and "busy" not in message:
-                    raise
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.25)
-        # Ordinary (non-journal-mode) contention honors busy_timeout.
-        self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            if read_only:
+                self._conn.execute("PRAGMA query_only=ON")
+            else:
+                # Journal-mode changes do NOT honor busy_timeout: on a fresh (non-WAL)
+                # database, if another process holds a write lock, the WAL pragma
+                # fails immediately with "database is locked". Retry within a bounded
+                # window so racing constructors converge on WAL instead of dying
+                # with a raw traceback before migrate()'s race guard can run.
+                deadline = time.monotonic() + 30.0
+                while True:
+                    try:
+                        self._conn.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        message = str(exc).lower()
+                        if "locked" not in message and "busy" not in message:
+                            raise
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.25)
+            # Ordinary (non-journal-mode) contention honors busy_timeout.
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+        except BaseException:
+            self._conn.close()
+            raise
 
     def close(self) -> None:
         with self._lock:
@@ -1195,6 +1285,29 @@ class Store:
                 (_now(), job_id),
             )
 
+    def defer_job(self, job: Job, reason: str, *, delay_s: int = 30) -> None:
+        """Release only this running claim, without spending an attempt.
+
+        A flat 30 seconds (not exponential) bounds outage polling. The claim's
+        updated_at is the ownership token; stale, settled and missing rows refuse.
+        Pending rows and their deadlines survive restart in the existing schema.
+        """
+        if (not isinstance(reason, str) or reason not in DEFERRAL_REASONS
+                or type(delay_s) is not int or delay_s != 30):
+            raise ValueError("invalid_deferral")
+        if not isinstance(job, Job) or job.status != "running":
+            raise ValueError("invalid_deferral_claim")
+        now = _now()
+        next_at = _iso(datetime.fromisoformat(now) + timedelta(seconds=delay_s))
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "UPDATE jobs SET status = 'pending', error = ?, next_attempt_at = ?, "
+                "updated_at = ? WHERE id = ? AND status = 'running' AND updated_at = ?",
+                (reason, next_at, now, job.id, job.updated_at),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("deferral_claim_lost")
+
     def mark_job_failed(self, job_id: str, error: str, *, max_attempts: int = 3,
                         backoff_base_s: int = 30) -> None:
         now = _now()
@@ -1425,7 +1538,8 @@ class Store:
     def create_mailbox(self, *, org_id: str, host: str, port: int, username: str,
                        password: str, ssl_mode: str = "ssl", poll_interval_s: int = 300,
                        subject_filter: str | None = None,
-                       delete_after_download: bool = False) -> str:
+                       delete_after_download: bool = False,
+                       operator_paused: bool = False) -> str:
         # Fail-closed validation: an unrecognized ssl_mode must never be
         # persisted — MailboxSession.connect would otherwise fail-open to
         # plaintext IMAP and leak the credentials in cleartext.
@@ -1434,14 +1548,40 @@ class Store:
                 f"ssl_mode must be one of {', '.join(VALID_SSL_MODES)}; got {ssl_mode!r}"
             )
         mailbox_id = uuid.uuid4().hex
+        pause_columns = ", enabled, operator_paused" if operator_paused else ""
+        pause_values = ", 0, 1" if operator_paused else ""
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO mailboxes (id, org_id, host, port, username, password, "
-                "ssl_mode, poll_interval_s, subject_filter, delete_after_download) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                f"ssl_mode, poll_interval_s, subject_filter, delete_after_download{pause_columns}) "
+                f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?{pause_values})",
                 (mailbox_id, org_id, host, port, username, password, ssl_mode,
                  poll_interval_s, subject_filter, int(delete_after_download)),
             )
+        return mailbox_id
+
+    def create_onboarded_mailbox(self, *, papra_org_id: str, org_name: str,
+                                 host: str, port: int, username: str, password: str,
+                                 ssl_mode: str, poll_interval_s: int) -> str:
+        """Atomically register a validated mapping and a never-enabled mailbox."""
+        mailbox_id = uuid.uuid4().hex
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT id, name FROM orgs WHERE papra_org_id = ?", (papra_org_id,)
+            ).fetchone()
+            if row is not None and row["name"] != org_name:
+                raise ValueError("organisation_name_conflict")
+            org_id = row["id"] if row is not None else uuid.uuid4().hex
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO orgs (id, papra_org_id, name) VALUES (?, ?, ?)",
+                    (org_id, papra_org_id, org_name))
+            self._conn.execute(
+                "INSERT INTO mailboxes (id, org_id, host, port, username, password, "
+                "ssl_mode, poll_interval_s, enabled, operator_paused) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1)",
+                (mailbox_id, org_id, host, port, username, password, ssl_mode,
+                 poll_interval_s))
         return mailbox_id
 
     def get_mailbox(self, mailbox_id: str) -> Mailbox | None:
@@ -1454,7 +1594,8 @@ class Store:
     def list_mailboxes(self, *, enabled_only: bool = False) -> list[Mailbox]:
         query = "SELECT * FROM mailboxes"
         if enabled_only:
-            query += " WHERE enabled = 1"
+            query += (" WHERE enabled = 1 AND operator_paused = 0 AND epoch_block_reason IS NULL"
+                      " AND epoch_verification_token IS NULL")
         query += " ORDER BY id"
         with self._lock:
             rows = self._conn.execute(query).fetchall()
@@ -1464,23 +1605,129 @@ class Store:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM mailboxes WHERE id = ?", (mailbox_id,))
 
+    def activate_mailbox_boundary(self, expected: Mailbox, *, uidvalidity: str,
+                                  uid_next: int) -> bool:
+        """One atomic, one-time CAS; never overwrite a changed snapshot or poll history.
+
+        Evidence is separate from the operational cursor: success, failure and
+        legacy replay may change that cursor but never this original snapshot.
+        The high-level activation operation owns serve.lock across IMAP + commit.
+        """
+        validate_uid_boundary(uidvalidity, uid_next)
+        if not mailbox_activation_eligible(expected):
+            return False
+        snapshot = asdict(expected)
+        # Compare every field, including credentials/host: a concurrent edit must
+        # not attach the old server's boundary to the new mailbox configuration.
+        predicate = " AND ".join(f"{column} IS ?" for column in snapshot)
+        with self._lock, self._conn:
+            result = self._conn.execute(
+                "UPDATE mailboxes SET activated_at=?, activation_uidvalidity=?, "
+                "activation_uid_next=?, last_seen_uid=?, uidvalidity=?, "
+                "operator_paused=0, enabled=1 WHERE " + predicate,
+                (_now(), uidvalidity, uid_next, uid_next - 1, uidvalidity,
+                 *snapshot.values()),
+            )
+            return result.rowcount == 1
+
+    def arm_mailbox_verification(self, expected: Mailbox, token: str) -> bool:
+        """Durable pre-network interlock. No poll completion evidence is written."""
+        if (expected.epoch_block_reason is not None or expected.operator_paused
+                or not expected.enabled or expected.epoch_verification_token is not None):
+            return False
+        snapshot = asdict(expected)
+        predicate = " AND ".join(f"{column} IS ?" for column in snapshot)
+        with self._lock, self._conn:
+            return self._conn.execute(
+                "UPDATE mailboxes SET epoch_verification_token=? WHERE " + predicate,
+                (token, *snapshot.values())).rowcount == 1
+
+    def finish_mailbox_verification(self, expected: Mailbox, *,
+                                    observed: str | None = None) -> bool:
+        """Clear only the owner's unchanged snapshot; optionally adopt first epoch."""
+        if expected.epoch_verification_token is None or expected.epoch_block_reason is not None:
+            return False
+        if observed is not None:
+            validate_uid_boundary(observed, 1)
+            if expected.uidvalidity is not None and expected.uidvalidity != observed:
+                return False
+        snapshot = asdict(expected)
+        predicate = " AND ".join(f"{column} IS ?" for column in snapshot)
+        with self._lock, self._conn:
+            return self._conn.execute(
+                "UPDATE mailboxes SET epoch_verification_token=NULL, uidvalidity=? WHERE "
+                + predicate, (expected.uidvalidity if observed is None else observed,
+                              *snapshot.values())).rowcount == 1
+
+    def block_mailbox_epoch(self, expected: Mailbox, *, observed: str | None,
+                            reason: str) -> bool:
+        """Close ingestion atomically; original epoch/cursor/evidence are immutable."""
+        if reason not in {"uidvalidity_changed", "uidvalidity_invalid"}:
+            raise ValueError("invalid_epoch_block_reason")
+        if observed is not None:
+            validate_uid_boundary(observed, 1)
+        if expected.epoch_block_reason is not None:
+            return False
+        snapshot = asdict(expected)
+        predicate = " AND ".join(f"{column} IS ?" for column in snapshot)
+        now = _now()
+        with self._lock, self._conn:
+            result = self._conn.execute(
+                "UPDATE mailboxes SET epoch_block_reason=?, epoch_block_observed=?, "
+                "epoch_blocked_at=?, enabled=0, last_poll_at=?, last_poll_succeeded=0, "
+                "last_error=?, consecutive_failures=consecutive_failures+1 WHERE " + predicate,
+                (reason, observed, now, now, reason, *snapshot.values()))
+            return result.rowcount == 1
+
+    def recover_mailbox_epoch(self, expected: Mailbox, *, confirmed_epoch: str,
+                              uid_next: int, from_uid: int) -> bool:
+        """Install explicitly confirmed fresh metadata and chosen scope in one CAS.
+
+        The shared offline operation holds serve.lock and probes before calling.
+        Recovery is not a poll and cannot manufacture successful poll evidence.
+        """
+        validate_uid_boundary(confirmed_epoch, uid_next)
+        if type(from_uid) is not int or not 0 <= from_uid < uid_next:
+            raise ValueError("invalid_recovery_scope")
+        if expected.epoch_block_reason is None and expected.epoch_verification_token is None:
+            return False
+        snapshot = asdict(expected)
+        predicate = " AND ".join(f"{column} IS ?" for column in snapshot)
+        with self._lock, self._conn:
+            result = self._conn.execute(
+                "UPDATE mailboxes SET uidvalidity=?, last_seen_uid=?, "
+                "epoch_block_reason=NULL, epoch_block_observed=NULL, epoch_blocked_at=NULL, "
+                "epoch_verification_token=NULL, "
+                "enabled=CASE WHEN operator_paused=1 THEN 0 ELSE 1 END WHERE " + predicate,
+                (confirmed_epoch, from_uid, *snapshot.values()))
+            return result.rowcount == 1
+
     def record_poll_success(self, mailbox_id: str, *, last_seen_uid: int,
                             uidvalidity: str | None) -> None:
+        """Record a completed successful IMAP poll, including an empty inbox.
+
+        last_poll_at is the last completed attempt, never a start/in-flight stamp.
+        Failure updates only that attempt stamp; replay changes neither timestamp.
+        """
         with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT 1 FROM mailboxes WHERE id = ?", (mailbox_id,)
             ).fetchone()
             if row is None:
                 raise ValueError(f"unknown mailbox: {mailbox_id}")
+            now = _now()
             self._conn.execute(
-                "UPDATE mailboxes SET last_seen_uid = ?, uidvalidity = ?, last_poll_at = ?, "
-                "last_error = NULL, consecutive_failures = 0 WHERE id = ?",
-                (last_seen_uid, uidvalidity, _now(), mailbox_id),
+                "UPDATE mailboxes SET last_seen_uid = ?, uidvalidity = ?, "
+                "last_poll_at = ?, last_success_at = ?, last_poll_succeeded = 1, "
+                "last_error = NULL, consecutive_failures = 0 WHERE id = ? "
+                "AND epoch_block_reason IS NULL AND epoch_verification_token IS NULL "
+                "AND (uidvalidity IS NULL OR uidvalidity IS ?)",
+                (last_seen_uid, uidvalidity, now, now, mailbox_id, uidvalidity),
             )
 
     def reset_mailbox_cursor(self, mailbox_id: str, *,
                              from_uid: int | None = None,
-                             reenable: bool = True) -> int | None:
+                             reenable: bool = True, confirmed: bool = False) -> int | None:
         """Rewind the poll cursor so mail is read again; returns the old cursor.
 
         This is the recovery path for a corrected sender allow-list: refused
@@ -1489,15 +1736,20 @@ class Store:
         the content dedup keeps already-ingested documents from being uploaded
         twice. Failure state is cleared too, because the point is to try again.
         """
+        if confirmed is not True:
+            raise ValueError("replay_confirmation_required")
         with self._lock, self._conn:
             row = self._conn.execute(
-                "SELECT last_seen_uid, enabled FROM mailboxes WHERE id = ?",
+                "SELECT last_seen_uid, enabled, epoch_block_reason, epoch_verification_token "
+                "FROM mailboxes WHERE id = ?",
                 (mailbox_id,),
             ).fetchone()
             if row is None:
                 raise ValueError(f"unknown mailbox: {mailbox_id}")
+            if row["epoch_block_reason"] is not None or row["epoch_verification_token"] is not None:
+                raise ValueError("epoch_recovery_required")
             previous, was_enabled = row[0], bool(row[1])
-            if from_uid is not None and from_uid < 0:
+            if from_uid is not None and (type(from_uid) is not int or from_uid < 0):
                 raise ValueError(f"from_uid must not be negative, got {from_uid}")
             if previous is not None and from_uid is not None and from_uid > previous:
                 # This is a rewind. Moving the cursor forward would retire mail
@@ -1506,11 +1758,15 @@ class Store:
                 raise ValueError(
                     f"refusing to move the cursor forward ({previous} -> {from_uid}); "
                     "replay only rewinds")
-            self._conn.execute(
+            result = self._conn.execute(
                 "UPDATE mailboxes SET last_seen_uid = ?, last_error = NULL, "
-                "consecutive_failures = 0, enabled = ? WHERE id = ?",
-                (from_uid, int(reenable), mailbox_id),
+                "consecutive_failures = 0, enabled = CASE WHEN operator_paused = 1 "
+                "THEN 0 ELSE ? END WHERE id = ? AND epoch_block_reason IS NULL "
+                "AND epoch_verification_token IS NULL AND last_seen_uid IS ?",
+                (from_uid, int(reenable), mailbox_id, previous),
             )
+            if result.rowcount != 1:
+                raise ValueError("mailbox_changed")
             # A mailbox disabled by three failed polls would otherwise stay
             # disabled after a successful replay: the counters were cleared but
             # the poll loop exits when the row says enabled = 0, so the operator
@@ -1520,7 +1776,14 @@ class Store:
 
     def record_poll_failure(self, mailbox_id: str, error: str, *,
                             disable_after: int = 3) -> None:
+        from papra_suite.logging_setup import SECRET_REGISTRY
+
         with self._lock, self._conn:
+            # Register complete mailbox secrets before bounding persisted diagnostics.
+            # Direct Store callers need not have initialized polling/logging.
+            for secret_row in self._conn.execute("SELECT password FROM mailboxes"):
+                SECRET_REGISTRY.add(secret_row["password"])
+            error = SECRET_REGISTRY.redact(error)
             row = self._conn.execute(
                 "SELECT consecutive_failures FROM mailboxes WHERE id = ?", (mailbox_id,)
             ).fetchone()
@@ -1529,7 +1792,10 @@ class Store:
             failures = row["consecutive_failures"] + 1
             self._conn.execute(
                 "UPDATE mailboxes SET consecutive_failures = ?, last_error = ?, "
-                "last_poll_at = ?, enabled = ? WHERE id = ?",
+                "last_poll_at = ?, last_poll_succeeded = 0, enabled = CASE "
+                "WHEN operator_paused = 1 OR epoch_block_reason IS NOT NULL "
+                "OR epoch_verification_token IS NOT NULL "
+                "THEN 0 ELSE ? END WHERE id = ?",
                 (failures, error[:500], _now(), 0 if failures >= disable_after else 1,
                  mailbox_id),
             )

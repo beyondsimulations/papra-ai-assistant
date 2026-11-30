@@ -435,7 +435,7 @@ def test_migration_005_adds_the_refused_write_history(tmp_path):
     store = Store(db_path)
     store.migrate()
     try:
-        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 9
         columns = {row["name"]: row for row in
                    store._conn.execute("PRAGMA table_info(index_ledger)")}
         assert columns["delivery_failures"]["notnull"] == 1
@@ -507,6 +507,43 @@ def test_failed_migration_005_leaves_nothing_behind_and_can_be_retried(tmp_path,
     store = Store(db_path)
     try:
         store.migrate()
-        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 9
     finally:
         store.close()
+
+
+def test_migration_006_preserves_mailbox_history_without_inventing_success(tmp_path):
+    path = build_store_at_version(tmp_path / "state.db", 5)
+    store = Store(path)
+    org = store.create_org(papra_org_id="remote", name="Org")
+    mailbox = store.create_mailbox(org_id=org, host="imap.test", port=993,
+                                   username="user", password="private-password")
+    store._conn.execute("UPDATE mailboxes SET last_error='legacy failure', "
+                        "last_poll_at='historical' WHERE id=?", (mailbox,))
+    store._conn.execute("UPDATE mailboxes SET last_seen_uid=42, uidvalidity='123', "
+                        "consecutive_failures=3, enabled=0 WHERE id=?", (mailbox,))
+    store._conn.commit()
+    before = dict(store._conn.execute("SELECT * FROM mailboxes").fetchone())
+    assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert "last_success_at" not in before
+    assert "last_poll_succeeded" not in before
+    store.migrate()
+    after = dict(store._conn.execute("SELECT * FROM mailboxes").fetchone())
+    assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert after.pop("operator_paused") == 0
+    for field in ("activated_at", "activation_uidvalidity", "activation_uid_next",
+                      "epoch_block_reason", "epoch_block_observed", "epoch_blocked_at",
+                      "epoch_verification_token"):
+        assert after.pop(field) is None
+    assert after.pop("last_success_at") is None
+    assert after.pop("last_poll_succeeded") is None
+    assert after == before
+    column = next(row for row in store._conn.execute("PRAGMA table_info(mailboxes)")
+                  if row["name"] == "last_success_at")
+    assert column["notnull"] == 0
+    assert store.get_mailbox(mailbox).last_success_at is None
+    outcome_column = next(row for row in store._conn.execute("PRAGMA table_info(mailboxes)")
+                          if row["name"] == "last_poll_succeeded")
+    assert outcome_column["notnull"] == 0
+    assert store.get_mailbox(mailbox).last_poll_succeeded is None
+    store.close()

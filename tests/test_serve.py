@@ -20,7 +20,7 @@ from papra_suite.store import Store
 BASE_ENV = {
     "PAPRA_ALLOWED_SENDERS": "sender@x.com",
     "PAPRA_BASE_URL": "http://papra:1221", "PAPRA_API_KEY": "k",
-    "LLM_BASE_URL": "http://llm:8000", "LLM_API_KEY": "k",
+    "LLM_BASE_URL": "https://omlx.snowy-byzantine.ts.net", "LLM_API_KEY": "k",
     "TITLE_MODEL": "t", "OCR_MODEL": "o", "ADMIN_PASSWORD": "p",
     "SWEEP_INTERVAL_S": "0",  # disable the sweep for the test
 }
@@ -288,41 +288,30 @@ async def test_serve_spawns_title_worker_and_one_ocr_worker_per_concurrency(tmp_
     store.close()
 
 
-async def test_sweep_loop_survives_an_escaping_sweep_failure(tmp_path, caplog):
-    """Sweep-guard pin: kills removing the try/except around `sweep_once` in
-    `_sweep_loop`. Failures really do escape the shipped sweep_once — a listing
-    entry without `id` raises KeyError outside its inner guards — and `serve`
-    only logs `task sweep exited unexpectedly` without restarting, so the
-    removed guard means externally uploaded PDFs are never discovered or OCR'd
-    until the process restarts."""
+async def test_sweep_loop_survives_an_escaping_sweep_failure(tmp_path, caplog, monkeypatch):
+    """The loop survives an escaping runtime failure; BaseException still stops it."""
     import logging
 
-    class EscapingSweepPapra:
-        """Iteration 1: a listing entry with no `id` (API drift) -> KeyError
-        escapes sweep_once. Iteration 2: the stop seam (BaseException passes
-        the guard), so reaching it proves the loop survived iteration 1."""
+    import papra_suite.pipeline as pipeline_mod
 
-        def __init__(self):
-            self.listings = 0
+    calls = []
 
-        async def list_documents(self, org_id, **kwargs):
-            self.listings += 1
-            if self.listings == 1:
-                return [{"name": "no-id.pdf", "mimeType": "application/pdf"}], 1
-            raise KeyboardInterrupt()
+    async def escaping_sweep(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        raise KeyboardInterrupt()  # BaseException must pass the loop guard
 
-    from papra_suite.pipeline import _sweep_loop
-
+    monkeypatch.setattr(pipeline_mod, "sweep_once", escaping_sweep)
     store = Store(tmp_path / "state.db")
     store.migrate()
     store.create_org(papra_org_id="org_1", name="Org")
-    papra = EscapingSweepPapra()
 
     with caplog.at_level(logging.ERROR):
         with pytest.raises(KeyboardInterrupt):
-            await _sweep_loop(store, papra, interval_s=0)
+            await pipeline_mod._sweep_loop(store, None, interval_s=0)
 
-    assert papra.listings == 2  # the loop SURVIVED the escaping KeyError
+    assert len(calls) == 2  # the loop SURVIVED the escaping runtime failure
     assert any("sweep loop error" in record.getMessage() for record in caplog.records)
     store.close()
 

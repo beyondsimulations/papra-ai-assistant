@@ -122,7 +122,7 @@ async def test_sigint_stops_serve_too(tmp_path, monkeypatch):
 def _replay_env(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("PAPRA_BASE_URL", "http://papra:1221")
     monkeypatch.setenv("PAPRA_API_KEY", "k")
-    monkeypatch.setenv("LLM_BASE_URL", "http://llm:8000")
+    monkeypatch.setenv("LLM_BASE_URL", "https://omlx.snowy-byzantine.ts.net")
     monkeypatch.setenv("LLM_API_KEY", "k")
     monkeypatch.setenv("TITLE_MODEL", "t")
     monkeypatch.setenv("OCR_MODEL", "o")
@@ -367,7 +367,7 @@ def test_replay_rewinds_the_cursor_and_clears_failure_state(monkeypatch, tmp_pat
 
     _replay_env(monkeypatch, tmp_path, capsys)
     mailbox_id, _ = _seed_store(tmp_path)
-    monkeypatch.setattr("sys.argv", ["papra-suite", "replay", "--mailbox-id",
+    monkeypatch.setattr("sys.argv", ["papra-suite", "replay", "--confirm-replay", "--mailbox-id",
                                      mailbox_id])
 
     assert main() == 0
@@ -380,13 +380,55 @@ def test_replay_rewinds_the_cursor_and_clears_failure_state(monkeypatch, tmp_pat
     assert mailbox.consecutive_failures == 0 and mailbox.last_error is None
 
 
+@pytest.mark.parametrize("operator_paused", [True, False])
+def test_replay_disabled_mailbox_feedback_matches_persisted_state(
+        monkeypatch, tmp_path, capsys, operator_paused):
+    from papra_suite.store import Store
+
+    _replay_env(monkeypatch, tmp_path, capsys)
+    store = Store(tmp_path / "state.db")
+    store.migrate()
+    org_id = store.create_org(papra_org_id="org_papra", name="Test")
+    mailbox_id = store.create_mailbox(
+        org_id=org_id, host="imap.test", port=993, username="u", password="p",
+        operator_paused=operator_paused,
+    )
+    if not operator_paused:
+        for _ in range(5):
+            store.record_poll_failure(mailbox_id, "boom")
+    assert store.get_mailbox(mailbox_id).enabled is False
+    store.close()
+    monkeypatch.setattr("sys.argv", ["papra-suite", "replay", "--confirm-replay", "--mailbox-id",
+                                     mailbox_id])
+
+    assert main() == 0
+    store = Store(tmp_path / "state.db")
+    try:
+        row = store.get_mailbox(mailbox_id)
+        assert row.enabled is (not operator_paused)
+        assert row.operator_paused is operator_paused
+    finally:
+        store.close()
+    output = capsys.readouterr().out
+    if operator_paused:
+        assert "remains paused" in output
+        assert "replay did not activate" in output
+        assert "re-enabled" not in output
+        assert "poll loop restarts" not in output
+    else:
+        assert ("mailbox was disabled by repeated poll failures and has been "
+                "re-enabled") in output
+        assert "polling begins on the next serve start" in output
+        assert "in flight" not in output and "next interval" not in output
+
+
 def test_replay_can_resume_after_a_given_uid(monkeypatch, tmp_path, capsys):
     from papra_suite.__main__ import main
     from papra_suite.store import Store
 
     _replay_env(monkeypatch, tmp_path, capsys)
     mailbox_id, _ = _seed_store(tmp_path, last_seen_uid=99)
-    monkeypatch.setattr("sys.argv", ["papra-suite", "replay", "--mailbox-id",
+    monkeypatch.setattr("sys.argv", ["papra-suite", "replay", "--confirm-replay", "--mailbox-id",
                                      mailbox_id, "--from-uid", "10"])
 
     assert main() == 0
@@ -405,7 +447,8 @@ def test_replay_names_the_known_mailboxes_for_a_typo(monkeypatch, tmp_path, caps
 
     _replay_env(monkeypatch, tmp_path, capsys)
     _seed_store(tmp_path)
-    monkeypatch.setattr("sys.argv", ["papra-suite", "replay", "--mailbox-id", "nope"])
+    monkeypatch.setattr("sys.argv", ["papra-suite", "replay", "--confirm-replay",
+                                     "--mailbox-id", "nope"])
 
     assert main() == 2
     err = capsys.readouterr().err
@@ -1048,3 +1091,113 @@ def test_check_does_not_swallow_a_store_misuse_when_opening(monkeypatch, tmp_pat
 
     with pytest.raises(ValueError):
         main()
+
+
+async def test_run_serve_refuses_before_store_or_pipeline_even_if_injected(tmp_path, monkeypatch):
+    from papra_suite.__main__ import run_serve
+    from papra_suite.config import load_config
+    from papra_suite.instance_lock import InstanceLockError, instance_lock
+    from papra_suite.store import Store
+
+    config = load_config({**BASE_ENV, "DATA_DIR": str(tmp_path)})
+    store = Store(tmp_path / "state.db")
+    store.migrate()
+    store.set_setting("legacy_workers", "sentinel")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("refusal must precede Store construction/migration/settings sync and pipeline")
+
+    monkeypatch.setattr("papra_suite.pipeline.serve", forbidden)
+    monkeypatch.setattr(store_module, "Store", forbidden)
+    try:
+        with instance_lock(tmp_path):
+            for kwargs in ({}, {"store": store}):
+                with pytest.raises(InstanceLockError, match="already serving"):
+                    await run_serve(config, **kwargs)
+        assert store.get_setting("legacy_workers") == "sentinel"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("outcome", ["success", "exception", "cancel"])
+async def test_run_serve_holds_lock_through_teardown_and_signal_restore(
+    tmp_path, monkeypatch, outcome,
+):
+    from papra_suite.__main__ import run_serve
+    from papra_suite.config import load_config
+    from papra_suite.instance_lock import InstanceLockError, instance_lock
+
+    config = load_config({**BASE_ENV, "DATA_DIR": str(tmp_path)})
+    entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    remove_signal_handler = loop.remove_signal_handler
+    restored = []
+
+    def assert_locked():
+        with pytest.raises(InstanceLockError, match="already serving"):
+            with instance_lock(tmp_path):
+                pytest.fail("released too soon")
+
+    def restore(sig):
+        assert_locked()
+        restored.append(sig)
+        return remove_signal_handler(sig)
+
+    async def serve(config, **kwargs):
+        entered.set()
+        try:
+            if outcome == "cancel":
+                await asyncio.Event().wait()
+            if outcome == "exception":
+                raise ValueError("pipeline failure")
+        finally:
+            assert_locked()
+
+    monkeypatch.setattr("papra_suite.pipeline.serve", serve)
+    monkeypatch.setattr(loop, "remove_signal_handler", restore)
+    task = asyncio.create_task(run_serve(config))
+    await entered.wait()
+    if outcome == "cancel":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif outcome == "exception":
+        with pytest.raises(ValueError, match="pipeline failure"):
+            await task
+    else:
+        await task
+    assert restored
+    with instance_lock(tmp_path):
+        pass
+
+
+def test_serve_lock_refusal_exit_two_and_check_allowed(tmp_path, monkeypatch, capsys):
+    from papra_suite.instance_lock import instance_lock
+
+    for key, value in {**BASE_ENV, "DATA_DIR": str(tmp_path)}.items():
+        monkeypatch.setenv(key, value)
+    with instance_lock(tmp_path):
+        monkeypatch.setattr(sys, "argv", ["papra-suite", "serve"])
+        assert main() == 2
+        stderr = capsys.readouterr().err
+        assert "already serving" in stderr
+        assert "Traceback" not in stderr
+        assert not (tmp_path / "state.db").exists()
+        monkeypatch.setattr(sys, "argv", ["papra-suite", "check"])
+        assert main() == 0
+        monkeypatch.setattr(sys, "argv", ["papra-suite", "events", "--json"])
+        assert main() == 0
+        assert capsys.readouterr().err == ""
+
+
+def test_serve_lock_filesystem_refusal_exit_two(tmp_path, monkeypatch, capsys):
+    for key, value in {**BASE_ENV, "DATA_DIR": str(tmp_path)}.items():
+        monkeypatch.setenv(key, value)
+    (tmp_path / "serve.lock").mkdir()
+    monkeypatch.setattr(sys, "argv", ["papra-suite", "serve"])
+    assert main() == 2
+    stderr = capsys.readouterr().err
+    assert "permissions" in stderr
+    assert "already serving" not in stderr
+    assert "Traceback" not in stderr
+    assert not (tmp_path / "state.db").exists()

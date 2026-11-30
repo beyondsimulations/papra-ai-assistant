@@ -176,7 +176,8 @@ class FakePapra:
             raise PapraError(f"GET document failed: 404 {document_id} not found", 404)
         return dict(document)
 
-    async def download_file(self, org_id: str, document_id: str) -> bytes:
+    async def download_file(self, org_id: str, document_id: str, *,
+                            max_bytes=100 * 1024 * 1024) -> bytes:
         self.download_calls += 1
         if (org_id, document_id) not in self.documents:
             raise PapraError(f"GET file failed: 404 {document_id} not found", 404)
@@ -350,7 +351,10 @@ class FakeKreuzakt:
         route = request.url.path
         self.calls.append((request.method, route))
         if route == "/api/health":
-            return self._json(json.loads((FIXTURES / "kreuzakt_health.json").read_text()))
+            # Explicit approved report for this in-memory positive server only.
+            return self._json({"status": "ok",
+                               "openai_base_url": "https://omlx.snowy-byzantine.ts.net/v1",
+                               "ocr_base_url": "https://omlx.snowy-byzantine.ts.net/v1"})
         if request.method == "GET" and route == "/api/queue":
             return self._queue(request)
         if request.method == "POST" and route == "/api/upload":
@@ -612,8 +616,8 @@ async def test_index_records_the_binding_and_writes_nothing_to_papra(store, job,
     assert fake_kz.upload_calls == [(index_upload_name(job), PDF_BYTES)]
     # Serial correlation (measured rule 1): mark, upload, correlate, in that order,
     # with one upload outstanding — not a batch that correlates afterwards.
-    assert fake_kz.calls[:4] == [
-        ("GET", "/api/queue"), ("POST", "/api/upload"),
+    assert fake_kz.calls[:5] == [
+        ("GET", "/api/queue"), ("GET", "/api/health"), ("POST", "/api/upload"),
         ("GET", "/api/queue"), ("GET", "/api/documents/7")]
     assert fake_kz.high_water_calls == [35]
 
@@ -1185,3 +1189,22 @@ async def test_time_spent_uploading_is_charged_to_the_wait_budget(store, job, fa
 
     assert len(fake_kz.upload_calls) == 1
     assert fake_kz.queue_reads == 1            # only the high-water read: no wait started
+
+
+@pytest.mark.parametrize("failure", [
+    PapraError("file exceeds max_bytes=8"),
+    PapraError("GET file failed after 3 attempts: interrupted original"),
+])
+async def test_index_download_uses_configured_boundary(
+        store, job, fake_papra, fake_kz, monkeypatch, failure):
+    async def bounded_download(org_id, document_id, *, max_bytes=None):
+        assert max_bytes == 8
+        raise failure
+
+    monkeypatch.setattr(fake_papra, "download_file", bounded_download)
+    with pytest.raises(type(failure), match=str(failure)):
+        await run_index_job(fake_kz, store, job, papra=fake_papra, max_document_bytes=8)
+    assert fake_papra.patched == []
+    assert store.ledger_get(ORG, DOC_ID).kreuzakt_id is None
+    assert fake_kz.upload_calls == []
+    assert store.get_job(job.id).status == "pending"

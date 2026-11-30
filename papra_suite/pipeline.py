@@ -10,15 +10,18 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 
+import httpx
+
 from papra_suite import indexing
 from papra_suite.allowlist import AllowList
 from papra_suite.config import OCR_MAX_DOCUMENT_BYTES, ConfigError
 from papra_suite.indexing import run_index_job, verify_once
-from papra_suite.kreuzakt_client import KreuzaktClient
-from papra_suite.llm_client import LLMClient
+from papra_suite.kreuzakt_client import KreuzaktClient, KreuzaktError
+from papra_suite.llm_client import LLMClient, LLMError
+from papra_suite.model_policy import ModelPolicyRefusal
 from papra_suite.ocr import OCR_SYSTEM_PROMPT, assemble_markdown, page_count, render_page
 from papra_suite.oversized import clear_oversized_skip, record_oversized_skip
-from papra_suite.papra_client import PapraClient
+from papra_suite.papra_client import PapraClient, PapraError
 from papra_suite.store import (
     CONTENT_SHRINK_POLICY_SETTING,
     CONTENT_SHRINK_RATIO_SETTING,
@@ -186,6 +189,9 @@ class SweepResult:
     non_pdf_skipped: int = 0
     errors: int = 0
     oversized_skipped: int = 0
+    incomplete_orgs: int = 0
+    capped_orgs: int = 0
+    trash_skipped: int = 0
     # Task 9: what delete/restore propagation did. Carried here rather than kept in the pass's
     # own return value because the sweep's log line is the one an operator reads, and two of
     # these (`deletions_aborted`, `deletions_capped`) are alarms that must not be visible only
@@ -227,7 +233,8 @@ async def run_ocr_job(papra: PapraClient, ocr_llm: LLMClient, job: Job, *,
         logger.info("ocr job skipped: papra=%s job=%s — Papra's text belongs to the index bridge "
                     "while index_content_delivery is on", job.document_id, job.id)
         return None
-    pdf_bytes = await papra.download_file(job.papra_org_id, job.document_id)
+    pdf_bytes = await papra.download_file(
+        job.papra_org_id, job.document_id, max_bytes=config.max_document_bytes)
     if len(pdf_bytes) > config.max_document_bytes:
         raise ValueError(f"document too large for OCR: {len(pdf_bytes)} bytes over "
                          f"{config.max_document_bytes}")
@@ -486,7 +493,8 @@ async def serve(config, *, stop: asyncio.Event | None = None,
             kreuzakt, store, job, papra=papra,
             poll_s=config.index_poll_interval_s,
             wait_timeout_s=config.index_wait_timeout_s,
-            max_attempts=config.index_max_attempts),
+            max_attempts=config.index_max_attempts,
+            max_document_bytes=config.max_document_bytes),
         max_attempts=config.index_max_attempts,
     ), name="index-worker"))
     if config.sweep_interval_s > 0:
@@ -678,7 +686,10 @@ async def _poll_loop(store: Store, papra: PapraClient, mailbox, *,
         mailbox_id = mailbox.id
         try:
             mailbox = store.get_mailbox(mailbox_id)
-            if mailbox is None or not mailbox.enabled:
+            if (mailbox is None or not mailbox.enabled
+                    or getattr(mailbox, "operator_paused", False)
+                    or getattr(mailbox, "epoch_block_reason", None)
+                    or getattr(mailbox, "epoch_verification_token", None)):
                 logger.info("poll loop stopping: mailbox %s deleted or disabled",
                             mailbox_id)
                 break
@@ -754,10 +765,13 @@ async def _sweep_loop(store: Store, papra: PapraClient, interval_s: int, *,
         try:
             result = await sweep_once(store, papra, kreuzakt=kreuzakt,
                                       max_document_bytes=max_document_bytes)
-            if result.documents_enqueued or result.non_pdf_skipped:
-                logger.info("sweep: %d checked, %d documents enqueued, %d non-pdf",
+            if (result.documents_enqueued or result.non_pdf_skipped or result.errors
+                    or result.incomplete_orgs or result.capped_orgs or result.trash_skipped):
+                logger.info("sweep: %d checked, %d documents enqueued, %d non-pdf, "
+                            "%d errors, %d incomplete orgs, %d capped orgs, %d trash skipped",
                             result.documents_checked, result.documents_enqueued,
-                            result.non_pdf_skipped)
+                            result.non_pdf_skipped, result.errors, result.incomplete_orgs,
+                            result.capped_orgs, result.trash_skipped)
         except Exception:  # noqa: BLE001
             logger.exception("sweep loop error")
         # Retention rides the sweep's heartbeat instead of a timer of its own: the
@@ -814,6 +828,25 @@ async def _verification_loop(store: Store, papra: PapraClient, kz, *,
         await asyncio.sleep(interval_s)
 
 
+def _deferral_reason(error: Exception) -> str | None:
+    """Only known typed outages defer. Explicit permanence always wins."""
+    if getattr(error, "permanent", False):
+        return None
+    if isinstance(error, ModelPolicyRefusal):
+        return error.reason
+    if isinstance(error, indexing.IndexTimeout):
+        return "index_unavailable"
+    for error_type, reason in ((LLMError, "llm_unavailable"),
+                               (PapraError, "papra_unavailable"),
+                               (KreuzaktError, "index_unavailable")):
+        if isinstance(error, error_type):
+            status = error.status
+            if ((status is None and isinstance(error.__cause__, httpx.TransportError))
+                    or status == 429 or (status is not None and 500 <= status < 600)):
+                return reason
+    return None
+
+
 async def worker_loop(store: Store, *, kind: str, handler,
                       idle_sleep_s: float = 1.0,
                       max_attempts: int | None = None) -> None:
@@ -854,6 +887,21 @@ async def worker_loop(store: Store, *, kind: str, handler,
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 - the loop must survive
+            reason = _deferral_reason(error)
+            if reason is not None:
+                while True:
+                    try:
+                        store.defer_job(job, reason)
+                    except sqlite3.Error:
+                        logger.error("job %s deferral_record_failed", job.id)
+                        await asyncio.sleep(max(0.1, min(idle_sleep_s, 1.0)))
+                        continue
+                    except ValueError:
+                        logger.error("job %s deferral_record_failed", job.id)
+                    else:
+                        logger.warning("job %s deferred: %s", job.id, reason)
+                    break
+                continue
             logger.error("job %s (%s) failed: %s", job.id, kind, error)
             try:
                 # Two permanence triggers (decisions §6):
@@ -932,28 +980,34 @@ async def sweep_once(store: Store, papra: PapraClient,
     documents_checked counts every document the sweep LISTED (including
     already-seen and non-PDF ones): it means "listed and examined", not
     "newly enqueued". Documents are paginated SWEEP_PAGE_SIZE at a time;
-    a page returning fewer than SWEEP_PAGE_SIZE documents ends the org.
-    Enqueuing never creates new Papra documents, so pagination is stable
-    while iterating.
+    a valid short page ends the org unless it contradicts the largest total
+    declared this pass. Totals are optional, untrusted discovery hints only.
+    Concurrent uploads/deletions can shift this offset-based listing.
 
     Orgs larger than MAX_SWEEP_PAGES * SWEEP_PAGE_SIZE documents cannot be
     covered in one pass, so each org persists its next page index in the
     settings table (key "sweep_offset:<papra_org_id>"): a pass that exhausts
-    the cap resumes where it stopped, and a pass that reaches a SHORT page
-    (org fully caught up) resets the offset to 0. This guarantees eventual
-    coverage of arbitrarily large orgs with bounded per-pass listing work.
+    the cap resumes where it stopped. Failed/malformed or contradicted pages
+    retain the current page for retry. A valid terminal short page resets to 0
+    for prefix rediscovery, even without totals (reported as incomplete, never
+    deletion proof). This bounds per-pass work while covering a stable archive.
     """
+    from papra_suite.logging_setup import SECRET_REGISTRY
+    from papra_suite.store import sanitize_event_text
+
     result = SweepResult()
     for org in store.list_orgs():
+        log_org = sanitize_event_text(SECRET_REGISTRY.redact(org.papra_org_id), limit=64)
         offset_key = f"sweep_offset:{org.papra_org_id}"
         try:
-            offset = int(store.get_setting(offset_key) or "0")
+            offset = max(0, int(store.get_setting(offset_key) or "0"))
         except ValueError:
             offset = 0  # a corrupt offset must not wedge the sweep
         page_index = offset
         short_page = False
         cap_exhausted = False
-        count = 0
+        max_total = 0
+        incomplete = False
         while True:
             try:
                 documents, count = await papra.list_documents(
@@ -961,17 +1015,45 @@ async def sweep_once(store: Store, papra: PapraClient,
                     page_size=SWEEP_PAGE_SIZE,
                     sort_field="createdAt", sort_order="desc",
                 )
-            except Exception as error:  # noqa: BLE001 - one org must not wedge the sweep
-                logger.error("sweep: listing documents for org %s failed: %s",
-                             org.papra_org_id, error)
+                # Prevalidate the entire page before durable enrollment.
+                if (not isinstance(documents, list) or len(documents) > SWEEP_PAGE_SIZE
+                        or any(not isinstance(row, dict)
+                               or not isinstance(row.get("id"), str)
+                               or not row["id"].strip()
+                               or any(ord(char) < 32 or 127 <= ord(char) <= 159
+                                      for char in row["id"])
+                               for row in documents)):
+                    raise ValueError("malformed_page")
+            except Exception:  # noqa: BLE001 - isolate unsafe listings to their org
+                # Never log raw upstream exception bodies or listing values.
+                logger.error("sweep: incomplete org %s page %d: listing_failed_or_malformed",
+                             log_org, page_index)
                 result.errors += 1
+                incomplete = True
                 break
+            if type(count) is int and count >= 0:
+                max_total = max(max_total, count)
+            else:
+                incomplete = True
+                logger.warning("sweep: incomplete org %s page %d: unknown_total",
+                               log_org, page_index)
             for document in documents:
                 result.documents_checked += 1
                 document_id = document["id"]
+                log_document = sanitize_event_text(SECRET_REGISTRY.redact(document_id), limit=64)
+                if indexing.papra_document_is_deleted(document):
+                    result.trash_skipped += 1
+                    continue
                 if store.document_seen(org.papra_org_id, document_id):
                     continue
                 try:
+                    if (any(document.get(key) is not None
+                            and not isinstance(document[key], str)
+                            for key in ("name", "mimeType"))
+                            or (document.get("originalSize") is not None
+                                and (type(document["originalSize"]) is not int
+                                     or document["originalSize"] < 0))):
+                        raise ValueError("malformed_metadata")
                     if _is_pdf(document):
                         original_size = document.get("originalSize")
                         if (original_size is not None
@@ -995,7 +1077,7 @@ async def sweep_once(store: Store, papra: PapraClient,
                             logger.warning(
                                 "sweep: skipping oversized document %s in org %s "
                                 "(%d bytes > %d)",
-                                document_id, org.papra_org_id,
+                                log_document, log_org,
                                 original_size, max_document_bytes,
                             )
                             result.oversized_skipped += 1
@@ -1011,9 +1093,10 @@ async def sweep_once(store: Store, papra: PapraClient,
                                 "sweep: document %s in org %s carries no "
                                 "originalSha256Hash in the listing; downloading "
                                 "to compute the content hash",
-                                document_id, org.papra_org_id,
+                                log_document, log_org,
                             )
-                            file_bytes = await papra.download_file(org.papra_org_id, document_id)
+                            file_bytes = await papra.download_file(
+                                org.papra_org_id, document_id, max_bytes=max_document_bytes)
                             file_hash = hashlib.sha256(file_bytes).hexdigest()
                         enqueue_index_job(
                             store, papra_org_id=org.papra_org_id, document_id=document_id,
@@ -1028,33 +1111,41 @@ async def sweep_once(store: Store, papra: PapraClient,
                             ingested_via="sweep",
                         )
                         result.non_pdf_skipped += 1
-                except Exception as error:  # noqa: BLE001 - one document must not wedge the sweep
-                    logger.error("sweep: processing document %s in org %s failed: %s",
-                                 document_id, org.papra_org_id, error)
+                except Exception:  # noqa: BLE001 - one document must not wedge the sweep
+                    logger.error("sweep: processing document %s in org %s failed: document_failed",
+                                 log_document, log_org)
                     result.errors += 1
             if len(documents) < SWEEP_PAGE_SIZE:
-                short_page = True
+                if page_index * SWEEP_PAGE_SIZE + len(documents) < max_total:
+                    incomplete = True
+                    result.errors += 1
+                    logger.error("sweep: incomplete org %s page %d: contradicted_short_page",
+                                 log_org, page_index)
+                else:
+                    # Unknown totals allow rediscovery, not deletion authority.
+                    short_page = True
                 break
             page_index += 1
             if page_index >= offset + MAX_SWEEP_PAGES:
                 cap_exhausted = True
                 break
-        if short_page:
-            # The org is fully caught up: restart from page 0 next pass so
-            # new documents (sorted desc by createdAt) are found quickly.
-            store.set_setting(offset_key, "0")
-        elif cap_exhausted:
+        if incomplete:
+            result.incomplete_orgs += 1
+        # Failed/contradicted pages stay current; valid terminal pages cycle
+        # back to the prefix, including when completeness is unknown.
+        store.set_setting(offset_key, "0" if short_page else str(page_index))
+        if cap_exhausted:
+            result.capped_orgs += 1
             # The page cap stopped us mid-org: persist the page index reached
             # so the NEXT pass continues where this one stopped. Without the
             # offset, an org larger than MAX_SWEEP_PAGES * SWEEP_PAGE_SIZE
             # documents would NEVER have its tail swept (every pass restarts
             # at page 0). The seen-table gate skips processed docs cheaply.
-            store.set_setting(offset_key, str(page_index))
-            remaining = max(0, (count or 0) - page_index * SWEEP_PAGE_SIZE)
+            remaining = max(0, max_total - page_index * SWEEP_PAGE_SIZE)
             logger.warning(
                 "sweep: page cap reached for org %s after %d pages; resuming at "
                 "page %d next pass (~%d documents remaining)",
-                org.papra_org_id, MAX_SWEEP_PAGES, page_index, remaining)
+                log_org, MAX_SWEEP_PAGES, page_index, remaining)
     if kreuzakt is None:
         # Said out loud, because the alternative is indistinguishable from a corpus in which
         # nothing was deleted: this sweep did not look for deletions at all. Propagation needs

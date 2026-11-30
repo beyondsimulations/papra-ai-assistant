@@ -27,7 +27,7 @@ from papra_suite.store import Store
 BASE_ENV = {
     "PAPRA_ALLOWED_SENDERS": "sender@x.com",
     "PAPRA_BASE_URL": "http://papra:1221", "PAPRA_API_KEY": "k",
-    "LLM_BASE_URL": "http://llm:8000", "LLM_API_KEY": "k",
+    "LLM_BASE_URL": "https://omlx.snowy-byzantine.ts.net", "LLM_API_KEY": "k",
     "TITLE_MODEL": "t", "OCR_MODEL": "o", "ADMIN_PASSWORD": "p",
 }
 
@@ -45,7 +45,7 @@ class StubPapra:
             }
         }
 
-    async def download_file(self, org_id, document_id):
+    async def download_file(self, org_id, document_id, *, max_bytes=100 * 1024 * 1024):
         return self.pdf
 
     async def get_document(self, org_id, document_id):
@@ -84,7 +84,7 @@ def make_llm(responses: list[str], finish_reasons: list[str] | None = None):
 
     from papra_suite.llm_client import LLMClient
 
-    return LLMClient("http://llm.test", "k", "m", backoff_base_s=0.0,
+    return LLMClient("https://omlx.snowy-byzantine.ts.net", "k", "m", backoff_base_s=0.0,
                      transport=httpx.MockTransport(handler)), calls
 
 
@@ -232,7 +232,7 @@ async def test_a_handover_that_lands_mid_ocr_stops_the_write(store, config):
             store.set_setting("index_content_delivery", "true")
         return httpx.Response(200, json={"choices": [{"message": {"content": "# Seite"}}]})
 
-    llm = LLMClient("http://llm.test", "k", "m", backoff_base_s=0.0,
+    llm = LLMClient("https://omlx.snowy-byzantine.ts.net", "k", "m", backoff_base_s=0.0,
                     transport=httpx.MockTransport(handler))
     papra = StubPapra(pdf_bytes)
 
@@ -916,7 +916,8 @@ async def test_worker_loop_backs_off_papra_5xx(store):
         await worker_loop(store, kind="ocr", idle_sleep_s=0, handler=handler)
 
     job = store.list_jobs()[0]
-    assert job.status == "pending" and job.attempts == 1  # normal backoff
+    assert job.status == "pending" and job.attempts == 0
+    assert datetime.fromisoformat(job.next_attempt_at) > datetime.now(UTC)
 
 
 async def test_worker_loop_fails_llm_4xx_immediately(store):
@@ -975,8 +976,9 @@ async def test_worker_loop_backs_off_llm_429(store):
         await worker_loop(store, kind="ocr", idle_sleep_s=0, handler=handler)
 
     job = store.list_jobs()[0]
-    assert job.status == "pending" and job.attempts == 1  # backoff, NOT permanent
-    assert "rate limited" in job.error
+    assert job.status == "pending" and job.attempts == 0
+    assert datetime.fromisoformat(job.next_attempt_at) > datetime.now(UTC)
+    assert job.error == "llm_unavailable"
 
 
 async def test_worker_loop_fails_status_400_immediately(store):
@@ -1031,7 +1033,8 @@ async def test_worker_loop_backs_off_status_500(store):
         await worker_loop(store, kind="ocr", idle_sleep_s=0, handler=handler)
 
     job = store.list_jobs()[0]
-    assert job.status == "pending" and job.attempts == 1  # backoff, NOT permanent
+    assert job.status == "pending" and job.attempts == 0
+    assert datetime.fromisoformat(job.next_attempt_at) > datetime.now(UTC)
 
 
 async def test_worker_loop_backs_off_llm_5xx(store):
@@ -1057,7 +1060,8 @@ async def test_worker_loop_backs_off_llm_5xx(store):
         await worker_loop(store, kind="ocr", idle_sleep_s=0, handler=handler)
 
     job = store.list_jobs()[0]
-    assert job.status == "pending" and job.attempts == 1  # normal backoff
+    assert job.status == "pending" and job.attempts == 0
+    assert datetime.fromisoformat(job.next_attempt_at) > datetime.now(UTC)
 
 
 async def test_worker_loop_fails_ocr_when_a_page_is_truncated(store, config, caplog):
@@ -1224,7 +1228,7 @@ async def test_sweep_continues_past_download_failure(store):
                 },
             }
 
-        async def download_file(self, org_id, document_id):
+        async def download_file(self, org_id, document_id, *, max_bytes=100 * 1024 * 1024):
             if document_id == "doc_1":
                 raise RuntimeError("404 not found")
             return self.pdf
@@ -1403,7 +1407,7 @@ async def test_sweep_uses_listing_hash_without_download(store):
                           "originalSha256Hash": "listing-hash-abc123"},
             }}
 
-        async def download_file(self, org_id, document_id):
+        async def download_file(self, org_id, document_id, *, max_bytes=100 * 1024 * 1024):
             self.download_calls += 1
             return self.pdf
 
@@ -1433,7 +1437,7 @@ async def test_sweep_falls_back_to_download_hash_when_listing_hash_absent(store,
                           "mimeType": "application/pdf"},
             }}
 
-        async def download_file(self, org_id, document_id):
+        async def download_file(self, org_id, document_id, *, max_bytes=100 * 1024 * 1024):
             self.download_calls += 1
             return self.pdf
 
@@ -1491,7 +1495,7 @@ async def test_sweep_skips_oversized_document(store, caplog):
                 },
             }}
 
-        async def download_file(self, org_id, document_id):
+        async def download_file(self, org_id, document_id, *, max_bytes=100 * 1024 * 1024):
             self.download_calls += 1
             return self.pdf
 
@@ -1524,7 +1528,7 @@ class SizedPdfPapra(StubPapra):
             for doc_id, size in sizes.items()
         }}
 
-    async def download_file(self, org_id, document_id):
+    async def download_file(self, org_id, document_id, *, max_bytes=100 * 1024 * 1024):
         self.download_calls += 1
         return self.pdf
 
@@ -1569,3 +1573,43 @@ async def test_the_sweep_obeys_the_configured_ceiling_not_the_imported_constant(
     assert oversized_seen(store).limit == 10
     # ...and the default ceiling admits the same document.
     assert (await sweep_once(store, SizedPdfPapra(doc_big=200))).oversized_skipped == 0
+
+
+@pytest.mark.parametrize("failure", [
+    PapraError("file exceeds max_bytes=8"),
+    PapraError("GET file failed after 3 attempts: interrupted original"),
+])
+async def test_ocr_download_uses_configured_boundary(store, monkeypatch, failure):
+    config = load_config({**BASE_ENV, "PAPRA_MAX_DOCUMENT_BYTES": "8"})
+    papra = StubPapra()
+
+    async def bounded_download(org_id, document_id, *, max_bytes=None):
+        assert max_bytes == 8
+        raise failure
+
+    monkeypatch.setattr(papra, "download_file", bounded_download)
+    job = make_job(store)
+    with pytest.raises(type(failure), match=str(failure)):
+        await run_ocr_job(papra, None, job, config=config, store=store)
+    assert papra.content_updates == []
+    assert store.get_job(job.id).status == "pending"
+
+
+@pytest.mark.parametrize("failure", [
+    PapraError("file exceeds max_bytes=8"),
+    PapraError("GET file failed after 3 attempts: interrupted original"),
+])
+async def test_sweep_hash_download_uses_configured_boundary(store, monkeypatch, failure):
+    papra = StubPapra()
+    limits = []
+
+    async def bounded_download(org_id, document_id, *, max_bytes=None):
+        limits.append(max_bytes)
+        raise failure
+
+    monkeypatch.setattr(papra, "download_file", bounded_download)
+    result = await sweep_once(store, papra, max_document_bytes=8)
+    assert limits == [8]
+    assert result.errors == 1 and result.documents_enqueued == 0
+    assert not store.document_seen("org_1", "doc_1")
+    assert store.list_jobs() == []

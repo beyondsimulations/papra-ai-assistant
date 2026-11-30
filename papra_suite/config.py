@@ -451,10 +451,17 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
 
     allowed_senders = parse_allowlist(env.get("PAPRA_ALLOWED_SENDERS", ""))
 
+    from papra_suite.model_policy import validate_model_url
+
+    try:
+        llm_base_url = validate_model_url(env.get("LLM_BASE_URL", ""))
+    except ValueError:
+        raise ConfigError("LLM_BASE_URL: model_origin_unapproved") from None
+
     return AppConfig(
         papra_base_url=_require_base_url(env, "PAPRA_BASE_URL"),
         papra_api_key=_require(env, "PAPRA_API_KEY"),
-        llm_base_url=_require_base_url(env, "LLM_BASE_URL"),
+        llm_base_url=llm_base_url,
         llm_api_key=_require(env, "LLM_API_KEY"),
         title_model=_require(env, "TITLE_MODEL"),
         ocr_model=_require(env, "OCR_MODEL"),

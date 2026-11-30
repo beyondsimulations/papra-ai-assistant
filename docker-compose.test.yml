@@ -115,10 +115,10 @@ services:
     platform: linux/amd64
     environment:
       DATA_DIR: /data
-      OCR_VLM_BASE_URL: "${OMLX_BASE_URL:-}"
+      OCR_VLM_BASE_URL: "${OMLX_BASE_URL:?Set approved HTTPS model URL with /v1; run model-preflight}"
       OCR_VLM_API_KEY: "${OMLX_API_KEY:-}"
       OCR_VLM_MODEL: "${OMLX_OCR_MODEL:-}"
-      OPENAI_BASE_URL: "${OMLX_BASE_URL:-}"
+      OPENAI_BASE_URL: "${OMLX_BASE_URL:?Set approved HTTPS model URL with /v1; run model-preflight}"
       OPENAI_API_KEY: "${OMLX_API_KEY:-}"
       METADATA_LLM_MODEL: "${OMLX_TEXT_MODEL:-}"
     volumes:

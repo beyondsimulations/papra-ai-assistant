@@ -55,9 +55,9 @@ class CountingPapra(PapraClient):
         self.lists += 1
         return await super().list_documents(org_id, **kwargs)
 
-    async def download_file(self, org_id, document_id):
+    async def download_file(self, org_id, document_id, *, max_bytes=100 * 1024 * 1024):
         self.downloads += 1
-        return await super().download_file(org_id, document_id)
+        return await super().download_file(org_id, document_id, max_bytes=max_bytes)
 
     async def update_document(self, org_id, document_id, **body):
         self.patches.append((document_id, body))

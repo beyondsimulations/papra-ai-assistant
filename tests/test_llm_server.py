@@ -4,10 +4,11 @@ from papra_suite.llm_client import LLMClient
 from tests.fakes.llm_server import FakeLLMServer
 
 
-async def test_fake_server_serves_scripted_responses():
+async def test_fake_server_serves_scripted_responses(monkeypatch):
     server = FakeLLMServer()
     server.responses.extend(["erste Seite", "zweite Seite", "letzte"])
     server.start()
+    monkeypatch.setattr("papra_suite.model_policy.APPROVED_MODEL_ORIGIN", server.url)
     try:
         async with LLMClient(server.url, "k", "m", backoff_base_s=0.0) as llm:
             assert await llm.chat([{"role": "user", "content": "a"}]) == "erste Seite"
@@ -19,7 +20,7 @@ async def test_fake_server_serves_scripted_responses():
         server.stop()
 
 
-async def test_fake_server_rejects_off_route_without_consuming_script():
+async def test_fake_server_rejects_off_route_without_consuming_script(monkeypatch):
     """Anti-recurrence strictness: the fake serves ONLY the standard
     /v1/chat/completions route (vLLM, Ollama and LM Studio document nothing
     else), and a request to any other path is a 404 that consumes NO scripted
@@ -28,6 +29,7 @@ async def test_fake_server_rejects_off_route_without_consuming_script():
     server = FakeLLMServer()
     server.responses.extend(["erste Seite", "zweite Seite"])
     server.start()
+    monkeypatch.setattr("papra_suite.model_policy.APPROVED_MODEL_ORIGIN", server.url)
     try:
         async with httpx.AsyncClient() as http:
             off_route = await http.post(
@@ -47,10 +49,11 @@ async def test_fake_server_rejects_off_route_without_consuming_script():
         server.stop()
 
 
-async def test_fake_server_failure_injection_and_retry():
+async def test_fake_server_failure_injection_and_retry(monkeypatch):
     server = FakeLLMServer()
     server.responses.extend([(500, {"error": "overloaded"}), "recovered"])
     server.start()
+    monkeypatch.setattr("papra_suite.model_policy.APPROVED_MODEL_ORIGIN", server.url)
     try:
         async with LLMClient(server.url, "k", "m", backoff_base_s=0.0) as llm:
             assert await llm.chat([{"role": "user", "content": "x"}]) == "recovered"

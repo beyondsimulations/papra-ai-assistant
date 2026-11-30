@@ -11,6 +11,19 @@ class PapraError(Exception):
         self.status = status
 
 
+class DocumentTooLarge(PapraError):
+    """A successful original response exceeds the configured limit.
+
+    `size` is the advisory Content-Length or a streamed byte-count lower bound, not
+    necessarily the full file size: the download stops as soon as it can refuse.
+    """
+
+    def __init__(self, message: str, status: int, *, limit: int, size: int) -> None:
+        super().__init__(message, status)
+        self.limit = limit
+        self.size = size
+
+
 class PapraClient:
     def __init__(self, base_url: str, api_key: str, *, timeout_s: float = 30.0,
                  backoff_base_s: float = 0.5,
@@ -33,12 +46,12 @@ class PapraClient:
         await self._client.aclose()
 
     async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
-        last_error = ""
+        last_error = None
         for attempt in range(MAX_ATTEMPTS):
             try:
                 response = await self._client.request(method, path, **kwargs)
             except httpx.TransportError as error:
-                last_error = str(error)
+                last_error = error
                 if attempt == MAX_ATTEMPTS - 1:
                     break
                 await asyncio.sleep(self._backoff_base_s * 4**attempt)
@@ -54,7 +67,9 @@ class PapraClient:
                 f"{method} {path} failed: {response.status_code} {response.text[:200]}",
                 response.status_code,
             )
-        raise PapraError(f"{method} {path} failed after {MAX_ATTEMPTS} attempts: {last_error}")
+        raise PapraError(
+            f"{method} {path} failed after {MAX_ATTEMPTS} attempts: {last_error}"
+        ) from last_error
 
     async def create_document(self, org_id: str, filename: str, content: bytes) -> dict:
         response = await self._request(
@@ -143,11 +158,76 @@ class PapraClient:
         declared = data.get("documentsCount")
         return data["documents"], declared if isinstance(declared, int) else None
 
-    async def download_file(self, org_id: str, document_id: str) -> bytes:
-        response = await self._request(
-            "GET", f"/api/organizations/{org_id}/documents/{document_id}/file"
-        )
-        return response.content
+    async def download_file(self, org_id: str, document_id: str, *,
+                            max_bytes: int = 100 * 1024 * 1024) -> bytes:
+        """Download an original with a hard body bound, including on error responses.
+
+        Request identity encoding and refuse servers that ignore it: decoding a compressed
+        chunk could allocate beyond the cap before we can inspect its decoded size.
+        """
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise ValueError("max_bytes must be a positive integer")
+        path = f"/api/organizations/{org_id}/documents/{document_id}/file"
+        last_error = None
+        for attempt in range(MAX_ATTEMPTS):
+            try:
+                async with self._client.stream(
+                    "GET", path, headers={"Accept-Encoding": "identity"},
+                ) as response:
+                    status = response.status_code
+                    encoding = response.headers.get("Content-Encoding", "identity")
+                    if encoding.strip().lower() != "identity":
+                        raise PapraError(
+                            f"GET {path} refused nonidentity Content-Encoding", status,
+                        )
+                    try:
+                        declared = int(response.headers.get("Content-Length", ""))
+                    except ValueError:
+                        declared = None
+                    if declared is not None and declared > max_bytes:
+                        if response.is_success:
+                            raise DocumentTooLarge(
+                                f"GET {path} exceeds max_bytes={max_bytes}", status,
+                                limit=max_bytes, size=declared,
+                            )
+                        raise PapraError(f"GET {path} exceeds max_bytes={max_bytes}", status)
+
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(body) + len(chunk) > max_bytes:
+                            if response.is_success:
+                                raise DocumentTooLarge(
+                                    f"GET {path} exceeds max_bytes={max_bytes}", status,
+                                    limit=max_bytes, size=len(body) + len(chunk),
+                                )
+                            raise PapraError(
+                                f"GET {path} exceeds max_bytes={max_bytes}", status,
+                            )
+                        if response.is_success:
+                            body.extend(chunk)
+                        else:
+                            # Error bodies are diagnostics, not files. Never drain a large
+                            # body just to retry, or to display the first 200 characters.
+                            body.extend(chunk[:200 - len(body)])
+                            if len(body) >= min(200, max_bytes):
+                                break
+                    if response.is_success:
+                        return bytes(body)
+                    # Diagnostics must not let server-selected codecs bypass status handling.
+                    preview = body.decode("utf-8", errors="replace")[:200]
+                # Leave the stream context (and release the connection) before backoff.
+                if (status == 429 or status >= 500) and attempt < MAX_ATTEMPTS - 1:
+                    await asyncio.sleep(self._backoff_base_s * 4**attempt)
+                    continue
+                raise PapraError(f"GET {path} failed: {status} {preview}", status)
+            except httpx.TransportError as error:
+                last_error = error
+                if attempt == MAX_ATTEMPTS - 1:
+                    break
+                await asyncio.sleep(self._backoff_base_s * 4**attempt)
+        raise PapraError(
+            f"GET {path} failed after {MAX_ATTEMPTS} attempts: {str(last_error)[:200]}"
+        ) from last_error
 
     async def list_tags(self, org_id: str) -> list[dict]:
         response = await self._request("GET", f"/api/organizations/{org_id}/tags")

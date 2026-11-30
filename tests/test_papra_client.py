@@ -424,3 +424,303 @@ async def test_aclose_closes_underlying_client():
     ) as client:
         pass
     assert client._client.is_closed is True
+
+
+class DownloadStream(httpx.AsyncByteStream):
+    def __init__(self, chunks, error=None):
+        self.chunks = chunks
+        self.error = error
+        self.reads = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            self.reads += 1
+            yield chunk
+        if self.error is not None:
+            raise self.error
+
+    async def aclose(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize("headers", [{}, {"Content-Length": "4"},
+                                     {"Transfer-Encoding": "chunked"}])
+async def test_download_exact_cap_and_identity_request(headers):
+    stream = DownloadStream([b"ab", b"cd"])
+
+    def handler(request):
+        assert request.method == "GET"
+        assert request.headers["Accept-Encoding"] == "identity"
+        return httpx.Response(200, headers=headers, stream=stream)
+
+    async with make_client(handler) as client:
+        assert await client.download_file(ORG, "doc_1", max_bytes=4) == b"abcd"
+    assert stream.closed
+
+
+@pytest.mark.parametrize("status", [200, 500])
+async def test_download_declared_oversize_refused_before_body_without_retry(status):
+    stream = DownloadStream([b"never read"])
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(status, headers={"Content-Length": "5"}, stream=stream)
+
+    async with make_client(handler) as client:
+        with pytest.raises(PapraError, match="exceeds max_bytes=4") as exc:
+            await client.download_file(ORG, "doc_1", max_bytes=4)
+    assert exc.value.status == status
+    assert len(calls) == 1
+    assert stream.reads == 0
+    assert stream.closed
+
+
+@pytest.mark.parametrize("headers", [{}, {"Content-Length": "1"},
+                                     {"Transfer-Encoding": "chunked"}])
+async def test_download_actual_oversize_refused_without_retry(headers):
+    stream = DownloadStream([b"abcd", b"e", b"unread"])
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, headers=headers, stream=stream)
+
+    async with make_client(handler) as client:
+        with pytest.raises(PapraError, match="exceeds max_bytes=4"):
+            await client.download_file(ORG, "doc_1", max_bytes=4)
+    assert len(calls) == 1
+    assert stream.reads == 2
+    assert stream.closed
+
+
+async def test_download_interrupted_read_retries_with_fresh_buffer(monkeypatch):
+    streams = [DownloadStream([b"old"], httpx.ReadError("interrupted")),
+               DownloadStream([b"new"], httpx.ReadError("interrupted")),
+               DownloadStream([b"done"])]
+    sleeps = []
+
+    async def sleep(delay):
+        assert streams[len(sleeps)].closed
+        sleeps.append(delay)
+
+    monkeypatch.setattr("papra_suite.papra_client.asyncio.sleep", sleep)
+    pending = iter(streams)
+    async with make_client(lambda request: httpx.Response(200, stream=next(pending))) as client:
+        client._backoff_base_s = 0.5
+        assert await client.download_file(ORG, "doc_1", max_bytes=4) == b"done"
+    assert sleeps == [0.5, 2.0]
+    assert all(stream.closed for stream in streams)
+
+
+@pytest.mark.parametrize("status, attempts", [(500, 3), (429, 3), (404, 1)])
+async def test_download_error_preview_is_bounded_and_status_preserved(status, attempts):
+    streams = []
+
+    def handler(request):
+        stream = DownloadStream([b"x" * 200, b"unread" * 1000])
+        streams.append(stream)
+        return httpx.Response(status, stream=stream)
+
+    async with make_client(handler) as client:
+        with pytest.raises(PapraError) as exc:
+            await client.download_file(ORG, "doc_1", max_bytes=300)
+    assert exc.value.status == status
+    assert str(exc.value).endswith(f"{status} " + "x" * 200)
+    assert len(streams) == attempts
+    assert all(stream.closed and stream.reads == 1 for stream in streams)
+
+
+@pytest.mark.parametrize("limit", [None, 0, -1, True, 1.5, "4"])
+async def test_download_invalid_limit_refused_before_request(limit):
+    def handler(request):
+        pytest.fail("invalid limit must not make a request")
+
+    async with make_client(handler) as client:
+        with pytest.raises(ValueError, match="positive integer"):
+            await client.download_file(ORG, "doc_1", max_bytes=limit)
+
+
+async def test_download_rejects_encoded_body_before_read():
+    stream = DownloadStream([b"not decoded"])
+    async with make_client(lambda request: httpx.Response(
+        200, headers={"Content-Encoding": "gzip"}, stream=stream,
+    )) as client:
+        with pytest.raises(PapraError, match="Content-Encoding"):
+            await client.download_file(ORG, "doc_1")
+    assert stream.closed and stream.reads == 0
+
+
+async def test_download_cancellation_closes_stream():
+    import asyncio
+
+    stream = DownloadStream([b"part"], asyncio.CancelledError())
+    async with make_client(lambda request: httpx.Response(200, stream=stream)) as client:
+        with pytest.raises(asyncio.CancelledError):
+            await client.download_file(ORG, "doc_1", max_bytes=4)
+    assert stream.closed
+
+
+async def test_download_transport_exhaustion_is_retried_three_times():
+    streams = []
+
+    def handler(request):
+        stream = DownloadStream([b"part"], httpx.ReadError("interrupted"))
+        streams.append(stream)
+        return httpx.Response(200, stream=stream)
+
+    async with make_client(handler) as client:
+        with pytest.raises(PapraError, match="after 3 attempts: interrupted"):
+            await client.download_file(ORG, "doc_1", max_bytes=4)
+    assert len(streams) == 3
+    assert all(stream.closed for stream in streams)
+
+
+async def test_download_transport_diagnostic_is_bounded_after_three_attempts():
+    calls = []
+    diagnostic = "illegal status line: " + "x" * 4000
+
+    def handler(request):
+        calls.append(request)
+        raise httpx.RemoteProtocolError(diagnostic)
+
+    async with make_client(handler) as client:
+        with pytest.raises(PapraError) as exc:
+            await client.download_file(ORG, "doc_1")
+    assert len(calls) == 3
+    prefix = f"GET /api/organizations/{ORG}/documents/doc_1/file failed after 3 attempts: "
+    assert str(exc.value) == prefix + diagnostic[:200]
+    assert len(str(exc.value)) == len(prefix) + 200
+    assert exc.value.status is None
+
+
+async def test_download_default_cap_is_100_mib():
+    stream = DownloadStream([b"unread"])
+    async with make_client(lambda request: httpx.Response(
+        200, headers={"Content-Length": str(100 * 1024 * 1024 + 1)}, stream=stream,
+    )) as client:
+        with pytest.raises(PapraError, match="exceeds max_bytes=104857600"):
+            await client.download_file(ORG, "doc_1")
+    assert stream.closed and stream.reads == 0
+
+
+async def test_download_error_body_also_obeys_actual_cap():
+    streams = []
+
+    def handler(request):
+        stream = DownloadStream([b"12345", b"unread"])
+        streams.append(stream)
+        return httpx.Response(500, stream=stream)
+
+    async with make_client(handler) as client:
+        with pytest.raises(PapraError, match="exceeds max_bytes=4") as exc:
+            await client.download_file(ORG, "doc_1", max_bytes=4)
+    assert exc.value.status == 500
+    assert len(streams) == 1
+    assert streams[0].closed and streams[0].reads == 1
+
+
+async def test_download_status_retry_closes_before_exponential_backoff(monkeypatch):
+    streams = [DownloadStream([b"busy"]), DownloadStream([b"busy"]),
+               DownloadStream([b"done"])]
+    statuses = iter([429, 503, 200])
+    pending = iter(streams)
+    sleeps = []
+
+    async def sleep(delay):
+        assert streams[len(sleeps)].closed
+        sleeps.append(delay)
+
+    monkeypatch.setattr("papra_suite.papra_client.asyncio.sleep", sleep)
+    async with make_client(lambda request: httpx.Response(
+        next(statuses), stream=next(pending),
+    )) as client:
+        client._backoff_base_s = 0.5
+        assert await client.download_file(ORG, "doc_1", max_bytes=4) == b"done"
+    assert sleeps == [0.5, 2.0]
+    assert all(stream.closed for stream in streams)
+
+
+@pytest.mark.parametrize("charset", ["base64_codec", "idna"])
+@pytest.mark.parametrize("status", [429, 503])
+async def test_download_malformed_error_charset_does_not_bypass_retry(charset, status):
+    streams = [DownloadStream([b"\xff" * 200, b"unread"]), DownloadStream([b"done"])]
+    responses = iter([
+        httpx.Response(status, headers={"Content-Type": f"text/plain;charset={charset}"},
+                       stream=streams[0]),
+        httpx.Response(200, stream=streams[1]),
+    ])
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return next(responses)
+
+    async with make_client(handler) as client:
+        assert await client.download_file(ORG, "doc_1", max_bytes=300) == b"done"
+    assert len(calls) == 2
+    assert all(stream.closed and stream.reads == 1 for stream in streams)
+
+
+@pytest.mark.parametrize("charset", ["base64_codec", "idna"])
+async def test_download_malformed_error_charset_preserves_terminal_status(charset):
+    stream = DownloadStream([b"\xff" * 200, b"unread"])
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(404, headers={"Content-Type": f"text/plain;charset={charset}"},
+                              stream=stream)
+
+    async with make_client(handler) as client:
+        with pytest.raises(PapraError) as exc:
+            await client.download_file(ORG, "doc_1", max_bytes=300)
+    assert exc.value.status == 404
+    assert str(exc.value).endswith("404 " + "\ufffd" * 200)
+    assert len(calls) == 1
+    assert stream.closed and stream.reads == 1
+
+
+async def test_download_encoding_refusal_message_is_bounded():
+    stream = DownloadStream([b"unread"])
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(503, headers={"Content-Encoding": "x" * 60000}, stream=stream)
+
+    async with make_client(handler) as client:
+        with pytest.raises(PapraError, match="Content-Encoding") as exc:
+            await client.download_file(ORG, "doc_1")
+    assert exc.value.status == 503
+    assert len(str(exc.value)) < 300
+    assert len(calls) == 1
+    assert stream.closed and stream.reads == 0
+
+
+@pytest.mark.parametrize("headers,size", [({"Content-Length": "9"}, 9), ({}, 5),
+                                         ({"Content-Length": "1"}, 5)])
+async def test_download_oversize_has_typed_size_evidence(headers, size):
+    import papra_suite.papra_client as module
+
+    stream = DownloadStream([b"abcd", b"e", b"unread"])
+    async with make_client(lambda request: httpx.Response(
+            200, headers=headers, stream=stream)) as client:
+        with pytest.raises(PapraError) as exc:
+            await client.download_file(ORG, "doc", max_bytes=4)
+    assert type(exc.value) is module.DocumentTooLarge
+    assert (exc.value.limit, exc.value.size) == (4, size)
+    assert stream.closed
+
+
+@pytest.mark.parametrize("headers", [{}, {"Content-Length": "9"}])
+async def test_oversized_error_response_is_not_original_size_evidence(headers):
+    import papra_suite.papra_client as module
+
+    async with make_client(lambda request: httpx.Response(
+            500, headers=headers, stream=DownloadStream([b"12345"]))) as client:
+        with pytest.raises(PapraError) as exc:
+            await client.download_file(ORG, "doc", max_bytes=4)
+    assert exc.value.status == 500
+    assert not isinstance(exc.value, module.DocumentTooLarge)

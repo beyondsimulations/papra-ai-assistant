@@ -8,6 +8,7 @@ import pytest
 from papra_suite.mail import (
     Attachment,
     compute_file_hash,
+    content_dedup_hash,
     dedup_hash,
     parse_message,
     sanitize_filename,
@@ -247,3 +248,21 @@ def test_a_misleading_sender_header_does_not_change_the_identity():
 def test_a_missing_from_header_is_ambiguous():
     from papra_suite.allowlist import AMBIGUOUS_FROM
     assert parse_message(_raw_with("Subject: hi")).from_header == AMBIGUOUS_FROM
+
+
+def test_content_dedup_hash_is_versioned_stable_and_content_sensitive():
+    metadata = ("mb1", "<m@x>", "f.pdf", 6)
+    file_hash = compute_file_hash(b"%PDF-1")
+    key = content_dedup_hash(*metadata, file_hash)
+    assert key.startswith("v2:")
+    assert key == content_dedup_hash(*metadata, file_hash)
+    assert key != dedup_hash(*metadata)
+    assert key != content_dedup_hash(*metadata, compute_file_hash(b"%PDF-2"))
+    for changed in [
+        ("mb2", "<m@x>", "f.pdf", 6),
+        ("mb1", "<other@x>", "f.pdf", 6),
+        ("mb1", None, "f.pdf", 6),
+        ("mb1", "<m@x>", "other.pdf", 6),
+        ("mb1", "<m@x>", "f.pdf", 7),
+    ]:
+        assert key != content_dedup_hash(*changed, file_hash)

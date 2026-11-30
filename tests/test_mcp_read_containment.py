@@ -599,3 +599,39 @@ def test_a_borrow_cannot_carry_state_the_view_did_not_ask_for():
     view = borrow_view(PapraReader, WithAnExtraHandle())
     assert not hasattr(view, "writer")
     assert view._backoff_base_s == 0.5, "the state the borrowed reads use has to come along"
+
+
+@pytest.mark.parametrize("chunks,refused", [([b"ab", b"cd"], False),
+                                           ([b"abcd", b"e", b"unread"], True)])
+async def test_reader_bounded_download_closes_stream(chunks, refused):
+    from papra_suite.papra_client import PapraError
+    from papra_suite.readers import PapraReader
+    from tests.test_papra_client import DownloadStream
+
+    stream = DownloadStream(chunks)
+    reader = PapraReader("http://papra", "key", transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=stream)))
+    try:
+        if refused:
+            with pytest.raises(PapraError, match="exceeds max_bytes=4"):
+                await reader.download_file(ORG, "doc", max_bytes=4)
+        else:
+            assert await reader.download_file(ORG, "doc", max_bytes=4) == b"abcd"
+        assert stream.closed
+    finally:
+        await reader.aclose()
+
+
+@pytest.mark.parametrize("method", ["POST", "patch", "DELETE", "PUT"])
+async def test_reader_stream_refuses_writes_before_transport(method):
+    from papra_suite.readers import PapraReader, ReadOnlyViolation
+
+    calls = []
+    reader = PapraReader("http://papra", "key", transport=httpx.MockTransport(
+        lambda request: calls.append(request)))
+    try:
+        with pytest.raises(ReadOnlyViolation):
+            reader._client.stream(method, "/anything")
+        assert calls == []
+    finally:
+        await reader.aclose()

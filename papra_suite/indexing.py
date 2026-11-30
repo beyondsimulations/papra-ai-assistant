@@ -39,6 +39,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from papra_suite.config import OCR_MAX_DOCUMENT_BYTES
 from papra_suite.kreuzakt_client import (
     AmbiguousCorrelation,
     CorrelationWindowFull,
@@ -1464,7 +1465,8 @@ def _require_budget(deadline: float, wait_timeout_s: float, job: Job, attempts_d
         + "; retriable, the job is re-queued with backoff")
 
 
-async def download_original(papra, job: Job) -> bytes:
+async def download_original(papra, job: Job, *,
+                            max_document_bytes: int = OCR_MAX_DOCUMENT_BYTES) -> bytes:
     """Papra's own bytes, always, and always the ones this job was queued for.
 
     There is deliberately no "reuse what Kreuzakt has" branch: the index may be
@@ -1487,7 +1489,8 @@ async def download_original(papra, job: Job) -> bytes:
     migration 004, but naming that job is still an operator's act
     (`papra-suite jobs --reset JOB_ID`) rather than something this job can do for itself.
     """
-    blob = await papra.download_file(job.papra_org_id, job.document_id)
+    blob = await papra.download_file(
+        job.papra_org_id, job.document_id, max_bytes=max_document_bytes)
     digest = hashlib.sha256(blob).hexdigest()
     if digest != job.content_hash:
         raise IndexFailed(
@@ -1540,7 +1543,8 @@ async def run_index_job(kz, store: Store, job: Job, *, papra,
                         poll_s: float = DEFAULT_POLL_S,
                         wait_timeout_s: float = DEFAULT_WAIT_TIMEOUT_S,
                         max_attempts: int = DEFAULT_INDEX_MAX_ATTEMPTS,
-                        max_recovery_actions: int = DEFAULT_INDEX_RECOVERY_ACTIONS
+                        max_recovery_actions: int = DEFAULT_INDEX_RECOVERY_ACTIONS,
+                        max_document_bytes: int = OCR_MAX_DOCUMENT_BYTES
                         ) -> IndexOutcome:
     """Upload one Papra document to Kreuzakt, find its queue row, record the id.
 
@@ -1593,7 +1597,7 @@ async def run_index_job(kz, store: Store, job: Job, *, papra,
     kreuzakt_id = await _upload_and_correlate(
         kz, store, job, papra=papra, generation=generation, poll_s=poll_s,
         wait_timeout_s=wait_timeout_s, max_attempts=max_attempts,
-        max_recovery_actions=max_recovery_actions)
+        max_recovery_actions=max_recovery_actions, max_document_bytes=max_document_bytes)
 
     bound = await _read_binding(kz, kreuzakt_id)
     if bound is None:
@@ -1622,7 +1626,7 @@ async def run_index_job(kz, store: Store, job: Job, *, papra,
 async def _upload_and_correlate(kz, store: Store, job: Job, *, papra, generation: int,
                                 poll_s: float, wait_timeout_s: float,
                                 max_attempts: int,
-                                max_recovery_actions: int) -> int:
+                                max_recovery_actions: int, max_document_bytes: int) -> int:
     """One upload, correlated, with a bounded recovery — and a reason on failure.
 
     The loop has two recoveries, and they are different actions because the failures
@@ -1659,7 +1663,9 @@ async def _upload_and_correlate(kz, store: Store, job: Job, *, papra, generation
             after_id = await kz.queue_high_water_mark()   # before the upload, always
             # The name we asked for is not the name the server stored, and the
             # stored name is what the queue reports: correlate on the response.
-            stored_name = await kz.upload(filename, await download_original(papra, job))
+            stored_name = await kz.upload(
+                filename, await download_original(papra, job,
+                                                  max_document_bytes=max_document_bytes))
         else:
             await kz.retry_queue(requeue_row)
             requeue_row = None

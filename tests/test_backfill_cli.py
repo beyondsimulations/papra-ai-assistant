@@ -129,7 +129,7 @@ class FakeListing:
         if error is not None:
             raise error
 
-    async def download_file(self, org_id, document_id):
+    async def download_file(self, org_id, document_id, *, max_bytes=100 * 1024 * 1024):
         self.download_calls += 1
         self._raise_for_download(document_id)
         return self.body
@@ -1102,3 +1102,64 @@ async def test_the_machine_payload_carries_two_different_counts(store):
     assert (machine["asked_for"], machine["new_rows"], machine["already_queued"]) == (4, 0, 4)
     assert machine["asked_for"] != machine["new_rows"]
     assert machine["asked_for"] == machine["new_rows"] + machine["already_queued"]
+
+
+@pytest.mark.parametrize("failure", [
+    PapraError("file exceeds max_bytes=8"),
+    PapraError("GET file failed after 3 attempts: interrupted original"),
+])
+async def test_backfill_hash_download_uses_configured_boundary(store, monkeypatch, failure):
+    papra = FakeListing()
+    papra.add("doc-no-hash", content_hash=None)
+    limits = []
+
+    async def bounded_download(org_id, document_id, *, max_bytes=None):
+        limits.append(max_bytes)
+        raise failure
+
+    monkeypatch.setattr(papra, "download_file", bounded_download)
+    result = await backfill_corpus(store, papra, orgs=[ORG], max_document_bytes=8)
+    assert limits == [8]
+    assert result.asked_for == 0
+    assert not result.complete
+    assert store.list_jobs() == []
+    assert store.ledger_get(ORG, "doc-no-hash") is None
+
+
+@pytest.mark.parametrize("declared", [None, 1])
+@pytest.mark.parametrize("headers", [{}, {"Content-Length": "9"}])
+@pytest.mark.parametrize("status", [200, 500])
+async def test_real_bounded_backfill_preserves_oversize_policy(store, declared, headers, status):
+    import httpx
+
+    from papra_suite.oversized import oversized_seen
+    from papra_suite.papra_client import PapraClient
+    from tests.test_papra_client import DownloadStream
+
+    listing = FakeListing()
+    listing.add("doc-huge", content_hash=None, size=declared)
+    listing.add("doc-later")
+    streams = []
+
+    def handler(request):
+        if request.url.path.endswith("/file"):
+            stream = DownloadStream([b"1234", b"5", b"unread"])
+            streams.append(stream)
+            return httpx.Response(status, headers=headers, stream=stream)
+        return httpx.Response(200, json={"documents": list(listing.records.values())})
+
+    async with PapraClient("http://papra", "key", backoff_base_s=0,
+                           transport=httpx.MockTransport(handler)) as papra:
+        result = await backfill_corpus(store, papra, orgs=[ORG], max_document_bytes=4)
+    assert result.asked_for == 1
+    assert store.ledger_get(ORG, "doc-later") is not None
+    if status == 500:
+        assert not result.complete
+        assert result.skipped_oversized == oversized_seen(store).count == 0
+    else:
+        assert result.complete and not result.unreadable
+        assert result.skipped_oversized == 1
+        evidence = oversized_seen(store)
+        assert evidence.documents[0].document_id == "doc-huge"
+        assert evidence.documents[0].size == (9 if headers else 5)
+    assert streams and all(s.closed for s in streams)

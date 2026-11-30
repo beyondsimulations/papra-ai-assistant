@@ -242,41 +242,33 @@ def _describe_event_scope(args) -> str:
 
 
 async def run_serve(config, **kwargs) -> None:
-    """Run serve until SIGTERM/SIGINT (or its own stop conditions) end it.
+    """Own DATA_DIR before pipeline startup, through teardown and signal restore.
 
-    WHY HANDLERS EXIST. serve already stops on an asyncio.Event, but with no
-    handler SIGTERM's DEFAULT disposition is to terminate the process where it
-    stands: serve's `finally` (cancel the poll loops and workers, close the
-    clients, close the store, and above all the task teardowns for every
-    poll loop's regex child) never runs. So a `docker stop` used to leave a
-    busy child orphaned at ppid=1 — only the child's own self-deadline ended
-    it, after it had burned a core for its whole budget. add_signal_handler is
-    the only mechanism that can run loop code from a signal, so the handler
-    does the one thing that matters: it sets serve's stop event, and shutdown
-    is the same clean path the tests drive. The handlers are removed on the
-    way out so a library use of this module does not keep the process's
-    signals pointed at a dead loop.
+    SIGTERM/SIGINT set the pipeline's stop event for graceful shutdown. Restore
+    the previous handlers before releasing ownership, even on errors/cancellation.
     """
     import asyncio
 
+    from papra_suite.instance_lock import instance_lock
     from papra_suite.pipeline import serve
 
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    previous: dict[int, object] = {}
-    for sig in STOP_SIGNALS:
+    with instance_lock(config.data_dir):
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        previous: dict[int, object] = {}
+        for sig in STOP_SIGNALS:
+            try:
+                previous[sig] = signal.getsignal(sig)
+                loop.add_signal_handler(sig, stop.set)
+            except (NotImplementedError, RuntimeError, ValueError):
+                previous.pop(sig, None)   # no signal support here: stop still works
         try:
-            previous[sig] = signal.getsignal(sig)
-            loop.add_signal_handler(sig, stop.set)
-        except (NotImplementedError, RuntimeError, ValueError):
-            previous.pop(sig, None)   # no signal support here: stop still works
-    try:
-        await serve(config, stop=stop, **kwargs)
-    finally:
-        for sig, handler in previous.items():
-            with contextlib.suppress(Exception):
-                loop.remove_signal_handler(sig)
-                signal.signal(sig, handler)   # restore exactly what we replaced
+            await serve(config, stop=stop, **kwargs)
+        finally:
+            for sig, handler in previous.items():
+                with contextlib.suppress(Exception):
+                    loop.remove_signal_handler(sig)
+                    signal.signal(sig, handler)   # restore exactly what we replaced
 
 
 def _index_line(index, index_unavailable) -> str:
@@ -705,6 +697,8 @@ def main() -> int:
              "UID shown by `events`, pass one LESS than that UID. The default "
              "re-reads the whole mailbox",
     )
+    replay.add_argument("--confirm-replay", action="store_true",
+                        help="explicitly confirm offline history replay")
     replay.add_argument("--dry-run", action="store_true",
                         help="report what would change and change nothing")
 
@@ -753,12 +747,34 @@ def main() -> int:
 
     mcp_cli.add_subparser(sub)
 
+    from papra_suite import mailboxes_cli
+
+    mailboxes_cli.add_subparser(sub)
+
+    from papra_suite import orgs_cli
+
+    orgs_cli.add_subparser(sub)
+
+    from papra_suite import preflight
+
+    preflight.add_subparser(sub)
+
+    from papra_suite import model_policy
+
+    model_policy.add_subparser(sub)
+
     args = parser.parse_args()
 
     try:
         config = load_config()
     except ConfigError as error:
-        print(f"configuration error: {error}", file=sys.stderr)
+        # New mailbox operations never render config values: malformed unrelated
+        # settings can contain credentials too, before a registry can be built.
+        if (args.command in {"preflight", "model-preflight", "orgs"}
+                or (args.command == "mailboxes" and args.mailboxes_command != "status")):
+            print("configuration error: invalid_configuration", file=sys.stderr)
+        else:
+            print(f"configuration error: {error}", file=sys.stderr)
         return 2
 
     if args.command == "check":
@@ -836,42 +852,21 @@ def main() -> int:
         print(_mcp_line(facts["mcp"]))
         return _check_exit_code(facts)
 
-    if args.command == "replay":
-        from papra_suite.store import Store
+    if args.command == "model-preflight":
+        return model_policy.run_model_preflight(config, args)
 
-        store = Store(config.data_dir / "state.db")
-        try:
-            mailbox = store.get_mailbox(args.mailbox_id)
-            if mailbox is None:
-                known = ", ".join(m.id for m in store.list_mailboxes()) or "none"
-                print(f"unknown mailbox {args.mailbox_id}; known mailboxes: {known}",
-                      file=sys.stderr)
-                return 2
-            scope = (f"mail after uid {args.from_uid}" if args.from_uid is not None
-                     else "the whole mailbox")
-            print(f"mailbox {mailbox.id} ({mailbox.username}@{mailbox.host}): "
-                  f"cursor is {mailbox.last_seen_uid}; replay would re-read "
-                  f"{scope}")
-            if args.dry_run:
-                print("dry run: nothing changed")
-                return 0
-            try:
-                previous = store.reset_mailbox_cursor(args.mailbox_id,
-                                                      from_uid=args.from_uid)
-            except ValueError as error:
-                print(f"replay refused: {error}", file=sys.stderr)
-                return 2
-            print(f"cursor rewound from {previous} to {args.from_uid}; "
-                  "already-ingested documents are protected by content dedup")
-            if not mailbox.enabled:
-                print("mailbox was disabled by repeated poll failures and has been "
-                      "re-enabled; the poll loop restarts on its next interval")
-            if mailbox.last_seen_uid is not None:
-                print("note: run this while `serve` is stopped, or expect the poll "
-                      "in flight to write its own cursor when it finishes")
-        finally:
-            store.close()
-        return 0
+    if args.command == "preflight":
+        return preflight.run_preflight(config, args)
+
+    if args.command == "replay":
+        from papra_suite.replay_cli import run_replay
+        return run_replay(config, args)
+
+    if args.command == "orgs":
+        return orgs_cli.run_orgs(config, args)
+
+    if args.command == "mailboxes":
+        return mailboxes_cli.run_mailboxes(config, args)
 
     if args.command == "events":
         return _run_events(config, args)
@@ -926,10 +921,14 @@ def main() -> int:
     if args.command == "serve":
         import asyncio
 
+        from papra_suite.instance_lock import InstanceLockError
         from papra_suite.mcp_server import McpListenerDied
 
         try:
             asyncio.run(run_serve(config))
+        except InstanceLockError as error:
+            print(f"serve refused: {error}", file=sys.stderr)
+            return 2
         except ConfigError as error:
             # The startup refusals — two writers of `content`, above all — arrive here as
             # this process's answer rather than as a traceback. A container that dies with

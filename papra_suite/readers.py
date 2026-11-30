@@ -204,7 +204,7 @@ class _GetOnlyClient:
     rather than the loophole: the view's own `_request` already refuses a write, but a caller that
     digs for the transport would otherwise find the ordinary client underneath. With this in front
     of it, **no verb that changes anything is reachable from the view's own method set** —
-    `_client.request("PATCH", …)` is refused on its way past, and there is nothing else to call.
+    `_client.request("PATCH", …)` and `_client.stream("PATCH", …)` are both refused.
 
     What is deliberately not claimed is stronger than that, because it cannot be: this is not a
     boundary against an already-compromised process, which the spec excludes in as many words.
@@ -222,6 +222,12 @@ class _GetOnlyClient:
             raise ReadOnlyViolation(
                 f"{method} is not a read: these views issue GET and nothing else")
         return await self._client.request(method, *args, **kwargs)  # type: ignore[attr-defined]
+
+    def stream(self, method: str, *args: object, **kwargs: object):
+        if str(method).upper() != "GET":
+            raise ReadOnlyViolation(
+                f"{method} is not a read: these views issue GET and nothing else")
+        return self._client.stream(method, *args, **kwargs)  # type: ignore[attr-defined]
 
     async def aclose(self) -> None:
         await self._client.aclose()   # type: ignore[attr-defined]

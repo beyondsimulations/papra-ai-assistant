@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 from papra_suite.indexing import IndexFailed, papra_document_is_deleted
 from papra_suite.kreuzakt_client import KreuzaktError
 from papra_suite.oversized import record_oversized_skip
-from papra_suite.papra_client import PapraClient, PapraError
+from papra_suite.papra_client import DocumentTooLarge, PapraClient, PapraError
 from papra_suite.pipeline import (
     OCR_MAX_DOCUMENT_BYTES,
     _is_pdf,
@@ -417,7 +417,11 @@ async def _consider(store: Store, papra, org: str, document: dict, generation: i
         result.needs_download += 1
         if not dry_run and budget.allows():
             try:
-                body = await papra.download_file(org, document_id)
+                body = await papra.download_file(org, document_id, max_bytes=max_document_bytes)
+            except DocumentTooLarge as error:
+                _refuse_oversized(store, result, org=org, document_id=document_id,
+                                  size=error.size, limit=error.limit, dry_run=dry_run)
+                return
             except READ_ERRORS as error:
                 # The listing is guarded and this is the walk's other network read: a document whose
                 # bytes would not arrive is neither queued nor refused, so the bucket is unfinished.

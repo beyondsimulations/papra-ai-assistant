@@ -1280,3 +1280,63 @@ def test_cleanup_says_so_when_the_backlog_outlives_the_pass(store, tmp_path, cap
     assert len(index.deleted) == CLEANUP_DUE_LIMIT      # one pass, one page
     assert f"{total - CLEANUP_DUE_LIMIT} delete(s) are still owed upstream" in captured.err
     assert "--cleanup" in captured.err
+
+
+@pytest.mark.parametrize("failure", [
+    PapraError("file exceeds max_bytes=8"),
+    PapraError("GET file failed after 3 attempts: interrupted original"),
+])
+async def test_ledger_hash_download_uses_configured_boundary(store, monkeypatch, failure):
+    record = seen_only(store, "doc-no-hash")
+    record.pop("originalSha256Hash")
+    papra = with_papra([record])
+
+    async def bounded_download(org_id, document_id, *, max_bytes=None):
+        assert max_bytes == 8
+        raise failure
+
+    monkeypatch.setattr(papra, "download_file", bounded_download)
+    with pytest.raises(type(failure), match=str(failure)):
+        await reconcile_generation(store, papra=papra, max_document_bytes=8)
+    assert store.ledger_get(ORG, "doc-no-hash") is None
+    assert jobs_for(store) == []
+
+
+@pytest.mark.parametrize("declared", [None, 1])
+@pytest.mark.parametrize("headers", [{}, {"Content-Length": "9"}])
+@pytest.mark.parametrize("status", [200, 500])
+async def test_real_bounded_reconcile_preserves_oversize_policy(store, declared, headers, status):
+    import httpx
+
+    from papra_suite.oversized import oversized_seen
+    from papra_suite.papra_client import PapraClient
+    from tests.test_papra_client import DownloadStream
+
+    huge = seen_only(store, "doc-a-huge", hash_=None)
+    if declared is not None:
+        huge["originalSize"] = declared
+    later = seen_only(store, "doc-b-later")
+    records = {r["id"]: r for r in [huge, later]}
+    streams = []
+
+    def handler(request):
+        if request.url.path.endswith("/file"):
+            stream = DownloadStream([b"1234", b"5", b"unread"])
+            streams.append(stream)
+            return httpx.Response(status, headers=headers, stream=stream)
+        return httpx.Response(200, json={"document": records[request.url.path.split("/")[-1]]})
+
+    async with PapraClient("http://papra", "key", backoff_base_s=0,
+                           transport=httpx.MockTransport(handler)) as papra:
+        if status == 500:
+            with pytest.raises(PapraError):
+                await reconcile_generation(store, papra=papra, max_document_bytes=4)
+            assert oversized_seen(store).count == 0
+        else:
+            result = await reconcile_generation(store, papra=papra, max_document_bytes=4)
+            assert (result.skipped_oversized, result.enrolled) == (1, 1)
+            evidence = oversized_seen(store)
+            assert evidence.documents[0].document_id == "doc-a-huge"
+            assert evidence.documents[0].size == (9 if headers else 5)
+            assert store.ledger_get(ORG, "doc-b-later") is not None
+    assert streams and all(s.closed for s in streams)

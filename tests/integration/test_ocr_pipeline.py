@@ -39,7 +39,7 @@ async def stack(tmp_path, papra_stack):
     store.create_org(papra_org_id=org_id, name="Integration Org")
     config = load_config({
         "PAPRA_BASE_URL": base_url, "PAPRA_API_KEY": api_key,
-        "LLM_BASE_URL": "http://fake.invalid", "LLM_API_KEY": "k",
+        "LLM_BASE_URL": "https://omlx.snowy-byzantine.ts.net", "LLM_API_KEY": "k",
         "TITLE_MODEL": "t", "OCR_MODEL": "o", "ADMIN_PASSWORD": "p",
         "DATA_DIR": str(tmp_path),
     })
@@ -49,7 +49,7 @@ async def stack(tmp_path, papra_stack):
     store.close()
 
 
-async def test_ocr_and_title_end_to_end(stack):
+async def test_ocr_and_title_end_to_end(stack, monkeypatch):
     store, papra, org_id, config = stack
     pdf = make_german_pdf()
     document = await papra.create_document(org_id, "rechnung-42.pdf", pdf)
@@ -67,6 +67,7 @@ async def test_ocr_and_title_end_to_end(stack):
         PAGE_ONE_MARKDOWN, PAGE_TWO_MARKDOWN, "Rechnung 42 – Bestellung",
     ])
     server.start()
+    monkeypatch.setattr("papra_suite.model_policy.APPROVED_MODEL_ORIGIN", server.url)
     ocr_llm = title_llm = None
     try:
         ocr_llm = LLMClient(server.url, "k", "ocr-model")

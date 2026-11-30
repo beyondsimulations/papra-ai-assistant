@@ -229,7 +229,7 @@ async def test_a_stranger_is_refused_and_replay_after_fixing_the_list_ingests_on
     assert after_refusal.enabled is True and after_refusal.consecutive_failures == 0
 
     # the operator adds the sender and rewinds the cursor
-    store.reset_mailbox_cursor(mailbox.id)
+    store.reset_mailbox_cursor(mailbox.id, confirmed=True)
     widened = parse_allowlist("sender@example.com, notallowed.test")
 
     replayed = await poll_mailbox_once(store, client, store.get_mailbox(mailbox.id),
@@ -239,7 +239,7 @@ async def test_a_stranger_is_refused_and_replay_after_fixing_the_list_ingests_on
     assert any(doc["name"] == "rechnung99.pdf" for doc in documents)
 
     # and a second replay must not create a duplicate
-    store.reset_mailbox_cursor(mailbox.id)
+    store.reset_mailbox_cursor(mailbox.id, confirmed=True)
     again = await poll_mailbox_once(store, client, store.get_mailbox(mailbox.id), org,
                                     allowlist=widened)
     assert again.documents_uploaded == 0
@@ -374,13 +374,13 @@ async def test_an_event_rows_uid_replays_the_message_it_named(ingestion_stack):
 
     widened = parse_allowlist("sender@example.com, notallowed.test")
 
-    store.reset_mailbox_cursor(mailbox.id, from_uid=row.uid)
+    store.reset_mailbox_cursor(mailbox.id, confirmed=True, from_uid=row.uid)
     same_cursor = await poll_mailbox_once(store, client, store.get_mailbox(mailbox.id),
                                           org, allowlist=widened)
     assert same_cursor.messages_scanned == 0    # the uid itself stays behind
     assert same_cursor.documents_uploaded == 0
 
-    store.reset_mailbox_cursor(mailbox.id, from_uid=row.uid - 1)
+    store.reset_mailbox_cursor(mailbox.id, confirmed=True, from_uid=row.uid - 1)
     replayed = await poll_mailbox_once(store, client, store.get_mailbox(mailbox.id),
                                        org, allowlist=widened)
     assert replayed.messages_scanned == 1

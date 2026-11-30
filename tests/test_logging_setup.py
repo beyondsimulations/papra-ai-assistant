@@ -148,7 +148,7 @@ def test_register_config_secrets_adds_all_env_secrets(store, capsys):
 
     env = {
         "PAPRA_BASE_URL": "http://papra:1221", "PAPRA_API_KEY": "ppapi_env_key_1",
-        "LLM_BASE_URL": "http://llm:8000", "LLM_API_KEY": "llm_env_key_2",
+        "LLM_BASE_URL": "https://omlx.snowy-byzantine.ts.net", "LLM_API_KEY": "llm_env_key_2",
         "TITLE_MODEL": "t", "OCR_MODEL": "o", "ADMIN_PASSWORD": "admin_env_pw_3",
     }
     config = load_config(env)

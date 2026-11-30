@@ -169,7 +169,8 @@ class FakePapra:
         self.patch_calls += 1
         raise AssertionError("the deletion pass wrote Papra's content")
 
-    async def download_file(self, org_id: str, document_id: str) -> bytes:
+    async def download_file(self, org_id: str, document_id: str, *,
+                            max_bytes=100 * 1024 * 1024) -> bytes:
         return PDF_BYTES
 
     async def aclose(self) -> None:

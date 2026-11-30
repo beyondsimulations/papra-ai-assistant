@@ -21,7 +21,7 @@ def completion_body(content: str, finish_reason=OMITTED) -> dict:
 
 def make_client(handler, **kwargs):
     return LLMClient(
-        "http://llm.test", "llm-key", "qwen3-vl", backoff_base_s=0.0,
+        "https://omlx.snowy-byzantine.ts.net", "llm-key", "qwen3-vl", backoff_base_s=0.0,
         transport=httpx.MockTransport(handler), **kwargs,
     )
 
@@ -169,7 +169,7 @@ async def test_backoff_sleeps_between_attempts():
         return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
     async with LLMClient(
-        "http://llm.test", "k", "m", backoff_base_s=0.05,
+        "https://omlx.snowy-byzantine.ts.net", "k", "m", backoff_base_s=0.05,
         transport=httpx.MockTransport(handler),
     ) as client:
         start = time.monotonic()
@@ -203,7 +203,7 @@ async def test_transport_errors_back_off_then_raise_llm_error(monkeypatch):
     monkeypatch.setattr(llm_client_mod, "asyncio", SimpleNamespace(sleep=spy_sleep))
 
     async with LLMClient(
-        "http://llm.test", "k", "m", backoff_base_s=0.05,
+        "https://omlx.snowy-byzantine.ts.net", "k", "m", backoff_base_s=0.05,
         transport=httpx.MockTransport(handler),
     ) as client:
         with pytest.raises(LLMError) as excinfo:
@@ -248,7 +248,7 @@ async def test_http_exhaustion_raises_with_status():
 async def test_timeout_is_passed_to_underlying_client():
     # httpx 0.28: a scalar timeout populates all four Timeout attributes,
     # so timeout.connect pins the pass-through
-    client = LLMClient("http://llm.test", "k", "m", timeout_s=12.5)
+    client = LLMClient("https://omlx.snowy-byzantine.ts.net", "k", "m", timeout_s=12.5)
     try:
         assert client._client.timeout.connect == 12.5
     finally:

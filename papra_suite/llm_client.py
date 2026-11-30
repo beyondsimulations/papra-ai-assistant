@@ -12,6 +12,8 @@ import logging
 
 import httpx
 
+from papra_suite.model_policy import validate_model_url
+
 logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 3
@@ -33,6 +35,7 @@ class LLMClient:
     def __init__(self, base_url: str, api_key: str, model: str, *,
                  timeout_s: float = 300.0, backoff_base_s: float = 0.5,
                  transport: httpx.AsyncBaseTransport | None = None) -> None:
+        base_url = validate_model_url(base_url)
         self._model = model
         self._backoff_base_s = backoff_base_s
         self._client = httpx.AsyncClient(
@@ -40,6 +43,9 @@ class LLMClient:
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=timeout_s,
             transport=transport,
+            trust_env=False,
+            follow_redirects=False,
+            verify=True,
         )
 
     async def __aenter__(self) -> "LLMClient":
@@ -67,7 +73,7 @@ class LLMClient:
                 raise LLMError("image given but no user message to attach it to")
         body = {"model": self._model, "messages": payload_messages}
 
-        last_error = ""
+        last_error = None
         for attempt in range(MAX_ATTEMPTS):
             try:
                 # The standard OpenAI-compatible route, /v1-namespaced: vLLM,
@@ -76,7 +82,7 @@ class LLMClient:
                 # wrong together with the client via a shared constant.
                 response = await self._client.post("/v1/chat/completions", json=body)
             except httpx.TransportError as error:
-                last_error = str(error)
+                last_error = error
                 if attempt == MAX_ATTEMPTS - 1:
                     break
                 await asyncio.sleep(self._backoff_base_s * 4**attempt)
@@ -146,4 +152,6 @@ class LLMClient:
                 f"chat completions failed: {response.status_code} {response.text[:200]}",
                 response.status_code,
             )
-        raise LLMError(f"chat completions failed after {MAX_ATTEMPTS} attempts: {last_error}")
+        raise LLMError(
+            f"chat completions failed after {MAX_ATTEMPTS} attempts: {last_error}"
+        ) from last_error

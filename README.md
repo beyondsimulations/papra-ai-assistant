@@ -1,5 +1,9 @@
 # papra-suite
 
+> **Current deployment-readiness contract (not a production-readiness claim):**
+> [tasks/plan.md](tasks/plan.md) and its [dependency-ordered roadmap](tasks/todo.md).
+> Historical documentation below is preserved; production deployment gates remain pending.
+
 A small service that watches one IMAP mailbox, uploads the PDF attachments it
 finds to a [Papra](https://github.com/papra-ai/papra) organisation, and asks a
 local OpenAI-compatible model to OCR them and name them. It is a companion
@@ -48,7 +52,7 @@ listener test imports directly because the SDK's client speaks it, not `httpx`).
 | Variable | Notes |
 |---|---|
 | `PAPRA_BASE_URL`, `PAPRA_API_KEY` | the Papra instance, e.g. `http://papra:1221` |
-| `LLM_BASE_URL`, `LLM_API_KEY` | OpenAI-compatible endpoint (OCR + titles) |
+| `LLM_BASE_URL`, `LLM_API_KEY` | OCR + titles: approved HTTPS root `https://omlx.snowy-byzantine.ts.net` only; no `/v1` path here |
 | `TITLE_MODEL`, `OCR_MODEL` | model names on that endpoint |
 | `ADMIN_PASSWORD` | dashboard login |
 | `PAPRA_ALLOWED_SENDERS` | `me@example.com, family.example.com` — see below |
@@ -65,6 +69,84 @@ listener test imports directly because the SDK's client speaks it, not `httpx`).
 | `PAPRA_INDEX_MAX_ATTEMPTS`, `PAPRA_INDEX_POLL_INTERVAL_S`, `PAPRA_INDEX_WAIT_TIMEOUT_S`, `PAPRA_INDEX_QUERY_MAX_CHARS`, `PAPRA_INDEX_SEARCH_SCAN_ROWS` | optional tuning of the index pipeline |
 | `PAPRA_MCP_URL` | the public URL of the MCP listener, e.g. `https://papra-mcp.ts.net`; it is what the Host and Origin allow-lists are built from, so a listener that is enabled without it refuses to start |
 | `PAPRA_MCP_HOST`, `PAPRA_MCP_PORT` | the bind, defaulting to `127.0.0.1:8765`. Anything but loopback needs the `mcp_bind_nonloopback` setting as well — see "Publishing the index to an agent" |
+
+### Model endpoint policy and submission deferral (ROADMAP12a / small 12b)
+
+**Approval provenance:** the user explicitly approved the exact origin verbatim
+`https://omlx.snowy-byzantine.ts.net` for both `LLM_BASE_URL` and `OMLX_BASE_URL`.
+This is not a generic “local”, private-network, loopback or Tailscale allowlist.
+There is no cloud fallback and no environment escape hatch for additional origins.
+
+```bash
+LLM_BASE_URL=https://omlx.snowy-byzantine.ts.net
+# Kreuzakt uses the SAME origin but needs the measured /v1 API prefix:
+OMLX_BASE_URL=https://omlx.snowy-byzantine.ts.net/v1
+PAPRA_KREUZAKT_URL=http://kreuzakt:3000
+python -m papra_suite model-preflight --json
+```
+
+`load_config` and direct `LLMClient` construction both enforce the approved HTTPS
+origin (effective port 443; scheme/host case canonicalized). The suite requires a
+root base because it posts `/v1/chat/completions` itself. Userinfo, encoded hosts,
+query/fragment markers, non-root paths, backslashes and controls are rejected
+before network construction. Its HTTP client explicitly ignores ambient proxy /
+certificate environment settings, does not follow redirects even on the same
+host, and keeps TLS verification enabled. Retries use the same origin, never an
+alternative provider. Papra/API origins are not model origins and are not
+restricted to this host.
+
+`model-preflight [--json]` validates config and performs only `GET /api/health`
+on configured Kreuzakt, without ambient proxies, redirects or authentication.
+It opens no state database, performs no migrations and sends no model/document
+payloads. Both reported `openai_base_url` and `ocr_base_url` must be nonempty
+strings on the approved origin; `/v1` is allowed here. Missing, unknown,
+unapproved or unavailable reporting exits **2** with fixed, credential-safe
+reasons. Only allowlisted facts are printed, never the health body or raw errors.
+Existing `check` / `check --json` remain their separate, offline contracts.
+
+The success scope is **`point_in_time_reported_configuration`**, not actual
+backend egress proof, model readiness or authentication proof. Kreuzakt is an
+external process: this suite's HTTP client cannot enforce its network behavior,
+provider fallback or embeddings egress (there is no in-repo embeddings path).
+The captured health fixture / Q0 contract reports the upstream baked-in cloud
+default `https://openrouter.ai/api/v1`; the measured `/v1` requirement is documented
+in [the cutover runbook](docs/superpowers/runbooks/2026-11-20-atlas-cutover.md).
+Repository Compose now requires nonempty explicit `OMLX_BASE_URL` instead of
+silently selecting an empty/default URL; run this preflight before submission.
+This source change does **not** reconfigure an existing shared scratch service.
+Keyless degraded extraction and endpoint privacy are distinct: no new API key
+requirement is introduced by this check, and an endpoint-policy PASS is not proof
+that configured model credentials work.
+
+**12a code capability reviewed done; small 12b implemented, review pending / gates
+BLOCKED; overall 12 NOT DONE.** Existing backend configuration is an operational
+prerequisite: the suite does not reconfigure or create another stack to pass this gate.
+
+Every `KreuzaktClient.upload` and `retry_queue` first performs a fresh health GET
+through that same client, validating **both** reported model origins. There is no
+positive cache. Unknown, unavailable or unapproved reports raise a fixed typed
+refusal before the POST/document body. Read/list/search/delete calls are not gated;
+this does **not** claim search is model-free. A health snapshot can race a backend
+configuration change before POST; it cannot enforce external egress or fallback.
+
+The existing worker queue defers policy refusals and known transient client failures
+(LLM/Papra/Kreuzakt: no response, 429, 5xx; index timeout) for a **flat 30 seconds**
+without spending attempts. It keeps the same job, payload and content hash. Only the
+current running claim can transition back to pending; deadlines persist in SQLite
+across restart. `jobs --json` exposes the existing `error`, `next_attempt_at` and
+`attempts` fields; deferred pending rows still block `jobs --drain`. Explicit
+permanent errors, non-429 4xx and unknown/coding failures retain bounded failure
+handling. New deferrals store/log only fixed safe reason codes, not upstream text.
+
+A refused upload cannot cause a binding, delivery, empty-extraction success marker
+or Papra PATCH. First-sight ledger enrollment may already have occurred. Rebuild
+work can still be scheduled while submission is blocked; scheduling is not data
+deletion or successful extraction. Queued generic provider errors, empty-extraction
+policy and title fallback remain gaps: no parsing of upstream provider strings or
+new blanket `IndexFailed` classification is claimed. See
+[submission deferral evidence](tasks/submission-deferral-evidence.md) for gates.
+There is no secure-launch claim. 10's actual runtime extraction ownership proof
+remains **BLOCKED / unknown**; prior 11 review evidence and other blockers are unchanged.
 
 Mailboxes (IMAP host, credentials, poll interval, delete-after-download) are
 stored in the database, not in the environment.
@@ -97,8 +179,13 @@ trust boundary is verified for a specific provider.
 | Command | |
 |---|---|
 | `papra-suite check [--json]` | config + migrations, the parsed allow-list, the handover state, and what was refused in the last 24 h; `--json` prints the same readout as one document for a script; exits 2 when the configuration cannot run as written; changes nothing |
+| `papra-suite mailboxes activate MAILBOX_ID [--json]` | explicit offline UID boundary snapshot and activation; serve must be stopped; polling starts on the next serve start |
+| `papra-suite orgs add --papra-org-id ID --name NAME [--json]` | explicitly validate and register one existing Papra organisation for discovery, without a mailbox; metadata-only access check |
+| `papra-suite mailboxes add --host HOST --username USER (--papra-org-id ID --org-name NAME \| --org-id LOCAL_ID) [--password-env NAME] [--json]` | validate Papra assignment and save a paused mailbox; prompts for password by default; no IMAP connection or ingestion |
+| `papra-suite mailboxes test ID [--json]` | read-only login + EXAMINE INBOX + logout; no message access or poll-state writes |
+| `papra-suite mailboxes status [--json]` | credential-free persisted IMAP poll evidence; read-only, no migration; exits 2 if the state store is missing, corrupt or has an outdated mailbox schema |
 | `papra-suite serve` | pollers, OCR and title workers, sweep loop |
-| `papra-suite replay --mailbox-id ID [--from-uid N] [--dry-run]` | rewind the poll cursor |
+| `papra-suite replay --mailbox-id ID [--from-uid N] (--confirm-replay or --dry-run)` | rewind the poll cursor |
 | `papra-suite events [--limit N] [--mailbox-id ID] [--kind K] [--since YYYY-MM-DD] [--json]` | why messages and attachments were **not** ingested |
 | `papra-suite metadata [--restore-auto \| --force] [--org-id ID] [--document-id ID] [--field name\|date\|notes] [--dry-run]` | deliver Kreuzakt's title, date and note into Papra, or hand a protected field back to automatic delivery |
 | `papra-suite ledger (--status \| --reindex-all \| --requeue \| --cleanup \| --clear-marks) [--dry-run] [--yes-i-mean-it]` | read the index ledger's counts; rebuild the index from Papra's bytes after Kreuzakt was wiped (`--invalidate` is the same command) or resume the queueing half of one (`--requeue`); settle upstream deletes the retries gave up on; release the deletion marks brake |
@@ -108,6 +195,280 @@ trust boundary is verified for a specific provider.
 | `papra-suite backfill [--org-id ID] [--limit N] [--all-stale] [--dry-run]` | queue what the index does not currently hold — including the documents the sweep will never visit — through the intake path, in bounded slices |
 | `papra-suite mcp-token (--create --label X [--org-id ID \| --all-buckets] \| --list \| --revoke --label X)` | mint, list and revoke the bearer tokens the MCP listener accepts. The plaintext is printed exactly once and only its sha256 is stored |
 | `papra-suite mcp [--status] [--enable \| --disable] [--allow-nonloopback \| --deny-nonloopback] [--dry-run] [--yes-i-mean-it]` | read or set the two settings rows that gate the MCP listener. Names the transition it wrote (`mcp_server_enabled: unset → 1`), refuses an enable whose bind or public URL `serve` would not start under, needs `--yes-i-mean-it` to let the listener leave loopback, and never prints a token or a token digest |
+
+### Standalone organisation registration (11a)
+
+Direct-upload-only organisations do not need a dummy mailbox. Explicitly opt in
+one existing Papra organisation to this DATA_DIR's existing discovery sweep:
+
+```sh
+papra-suite orgs add --papra-org-id YOUR_EXISTING_PAPRA_ORG_ID --name 'Invoices' --json
+```
+
+`--name` is required, including on repeat. The same Papra ID and exact same name
+reuse the local mapping; a different name is refused, never silently renamed
+(including concurrent registrations). IDs must be nonempty, control-free path
+segments: `.`, `..`, path/query delimiters and percent escapes are refused before
+HTTP. Names must be nonempty and control-free.
+
+Registration shares mailbox onboarding's existing `list_documents(page_size=1)`
+metadata access check. An accepted empty listing is valid; it proves only what
+that API accepts for this credential now. Registration initializes/migrates local
+SQLite if necessary, then saves only an organisation mapping. Validation/access
+failures create no mapping or mailbox. It never lists/enrols all organisations,
+creates remote organisations, uploads/downloads PDF bodies, connects IMAP, calls
+models/Kreuzakt, enables mailboxes or starts a daemon. JSON success exposes only
+`org_id`, `papra_org_id`, `name`; failure exposes a fixed `error` code (exit 2).
+Displayed values are credential-redacted before bounding; the stored name is
+unchanged. Text mode is the same allowlist, safely quoted for terminals.
+
+A subsequent existing sweep can discover direct Papra PDFs for that mapping even
+with **zero mailboxes**, persisting the ledger/index job through the existing
+intake path. Registration itself queues no work. This command is explicit local
+opt-in, not automatic production enrolment or deployment approval. ROADMAP 11 is
+**REVIEWED DONE** (11a and 11b); see
+[direct-upload evidence](tasks/direct-upload-evidence.md).
+Extraction ownership and preflight limitations are unchanged: **V-ops runtime
+ownership proof remains BLOCKED / unknown**; see
+[ownership verification and limits](docs/extraction-ownership.md). No runtime
+ownership verification or production-readiness claim follows from registration.
+
+### Direct-upload discovery limits and retries (11b)
+
+The existing sweep lists registered organisations in descending creation order,
+50 rows per page, at most 100 pages per organisation per pass. The persisted
+`sweep_offset:<Papra org ID>` is a discovery coverage/retry cursor, **not deletion
+proof**. Full pages advance it even if a declared count says there are no more
+rows; hitting the cap resumes next pass and is reported as capped coverage, not
+malformed data. Concurrent uploads/deletions can shift offset pages: this is
+bounded, repeated rediscovery, not a point-in-time inventory guarantee.
+
+Malformed pages (including invalid IDs) and listing failures retain the failed
+page for retry, report an incomplete organisation/error, and do not block other
+organisations or the independent deletion/cleanup/liveness stages. An invalid
+page enrolls no rows. A short page contradicting the largest total declared in
+that pass also retains its current page, rather than silently claiming completion.
+A consistent short page cycles back to page zero for new uploads. Missing or
+invalid totals are explicitly reported as **unknown/incomplete**; a valid short
+page still cycles to zero so new prefix arrivals are not starved. No total means
+no completeness proof and never authorizes destructive deletion. The separate,
+trusted deletion walker and its fail-closed checks remain unchanged.
+
+Trash is skipped before seen flags, permanent non-PDF/oversize decisions,
+downloads or enrollment. Discovery neither deletes nor creates tombstones from
+trash: an unseen ID restored later remains eligible. Already-seen documents
+continue through the existing deletion/restore machinery. Valid live PDFs use
+the existing ledger → job → seen path and metadata hash where available;
+missing hashes use the configured bounded original download. Failed downloads
+and malformed metadata remain unseen/retryable. Non-PDF and live oversized
+permanent-seen policy is unchanged. Loop summaries expose errors, incomplete
+organisations, capped coverage and skipped trash, without logging raw upstream
+error bodies. These are discovery signals, not a new dashboard or readiness proof.
+
+### Paused mailbox onboarding (06)
+
+No manual SQLite INSERT is needed to register a local organisation mapping:
+
+```sh
+papra-suite mailboxes add --host imap.example.net --username invoices@example.net \
+  --papra-org-id YOUR_EXISTING_PAPRA_ORG_ID --org-name 'Invoices'
+# Prompts without echo; fails closed if getpass cannot disable echo.
+# There is deliberately no literal --password argument.
+# For automation, supply a secret environment variable via --password-env IMAP_PASSWORD.
+papra-suite mailboxes test MAILBOX_ID --json
+papra-suite mailboxes status --json
+```
+
+Use `--org-id LOCAL_ORG_ID` instead of `--papra-org-id`/`--org-name` to reuse a
+local mapping. Both routes check access using the existing Papra document-list
+metadata API with `page_size=1`; they do not upload/download documents, read
+bodies or create remote organisations. A successful empty listing proves that
+this API accepts the configured credential for this organisation now, not that
+future uploads will succeed. New local mappings require a nonempty name;
+an existing mapping is never silently renamed. Invalid input or refused access
+creates no mailbox. Local mapping and mailbox insertion are one transaction.
+
+`add` explicitly initializes/migrates the store and saves `enabled=0` plus a durable
+operator pause atomically. It does **not** connect IMAP, ingest history, establish
+an activation UID boundary, fabricate a poll success/cursor, or activate anything.
+Replay and failure handlers cannot enable explicitly paused rows. Existing legacy
+rows keep their enabled state and are not retroactively assigned operator intent.
+Activation is a separate explicit offline operation (07), described below;
+UIDVALIDITY blocks and guarded replay/recovery (08) are implemented, review pending.
+
+### Explicit offline activation (07 — reviewed done)
+
+This command is **not approval to activate production/live mailboxes**. Live
+activation remains blocked until the roadmap's operator approvals and launch
+checks. For an approved scratch/local activation only:
+
+```sh
+# Operator prerequisite: stop serve using your normal deployment procedure.
+# The CLI never stops or restarts services itself.
+papra-suite mailboxes activate MAILBOX_ID --json
+# Success reports state=activated, polling=next_serve_start.
+# Operator action: start serve again using your normal deployment procedure.
+```
+
+Activation acquires the existing `DATA_DIR/serve.lock` before opening the writable
+store or running migrations, and holds it through snapshot and commit. If serve
+owns that lock it refuses with `serve_running`; do not delete, replace or truncate
+the lock file. Only untouched, explicitly paused/disabled onboarded rows qualify;
+active, legacy-enabled, previously polled, cursor-bearing or previously activated
+rows are refused. A stale concurrent row change is not overwritten.
+
+It logs in and EXAMINEs INBOX read-only, strictly requires both UIDVALIDITY and
+UIDNEXT as canonical ASCII decimals (no leading zeros) in 1..4294967295, and always attempts logout. Missing or
+invalid metadata leaves the row paused. Activation never SEARCHes/FETCHes mail,
+reads bodies, uploads documents, changes message flags or EXPUNGEs. One atomic
+update records `activated_at`, `activation_uidvalidity`, `activation_uid_next`,
+sets the operational epoch and cursor to `UIDNEXT - 1`, and enables/unpauses the
+mailbox. UIDNEXT=1 gives cursor zero even for an empty inbox. Activation does not
+write poll-attempt/success timestamps and is not a successful poll.
+
+The snapshot point is the server's EXAMINE UIDNEXT boundary, **not message Date**
+and not the later local commit time. UIDs below that snapshot are excluded from
+normal subsequent polling; a later UID is eligible even if it is a forwarded PDF
+with an old Date. Original activation evidence persists across restart, polls,
+failures and explicitly confirmed replay. Startup enumerates enabled mailboxes once: activation
+does not dynamically schedule a worker; the **next serve start** picks it up.
+
+### Epoch blocks, recovery and replay (08 — implemented, review pending)
+
+Every mailbox, including legacy rows, blocks ingestion on changed, missing or
+invalid UIDVALIDITY **before any UID SEARCH/FETCH**. Observed metadata must be a
+canonical nonzero ASCII decimal in 1..4294967295; bare and exact named responses
+are supported, not arbitrary trailing tokens or a fallback epoch zero. An unknown
+first epoch may be established only from valid metadata. A block disables polling,
+records a failed completed attempt and fixed alertable reason (`uidvalidity_changed`
+or `uidvalidity_invalid`), and preserves the previous cursor, operational epoch,
+last successful poll, original activation evidence and separate operator pause.
+It persists across restart; a later matching epoch never auto-unblocks it. Alert
+**delivery** is future work; these are persisted/logged failure signals, not health.
+
+Before connecting, each poll durably arms a unique SQLite verification interlock
+against the **fresh persisted** mailbox configuration, epoch and cursor. Only its
+owner can clear that unchanged snapshot after valid matching metadata (or the
+first valid unknown epoch), and it must commit that clearance before any fetch.
+If the process is interrupted, validation cannot commit, or a detected epoch hazard
+cannot persist its actual block, the pending interlock survives restart and prevents
+all ingestion—even if the server later returns the old epoch. Pending verification
+is **not** a completed poll or evidence of liveness; timestamps/counters are not
+invented. The status state `epoch_verification_pending_or_interrupted` cannot
+identify an active owner versus an interrupted process. **Interrupted verification
+requires explicit manual recovery**, not automatic replay or rebaselining.
+A connection/probe outage with no observed epoch hazard may clear only its own
+unchanged interlock and follow normal failure/retry accounting; failed cleanup
+leaves it fail-closed. No second marker file or separate state authority is used.
+
+Ordinary replay cannot recover an epoch block or pending verification. With serve stopped, explicitly
+confirm the **fresh EXAMINE** epoch and choose exactly one recovery scope:
+
+```sh
+# Skip messages already present in the freshly examined epoch:
+papra-suite mailboxes recover MAILBOX_ID --confirm-uidvalidity 12345 --skip-existing --json
+# Or explicitly re-read that epoch's history strictly AFTER UID N (0 means all):
+papra-suite mailboxes recover MAILBOX_ID --confirm-uidvalidity 12345 --from-uid 0 --json
+```
+
+There is no default recovery scope. `--skip-existing` sets the cursor to fresh
+`UIDNEXT - 1`; `--from-uid N` requires `0 <= N <= UIDNEXT - 1`. The confirmation
+must match the server now, not merely a previously stored block observation.
+Recovery only accepts actual epoch blocks or orphaned pending verifications,
+never acts as a general resume/unpause, and never fetches messages. It atomically
+clears both the actual block and pending token and installs the chosen
+epoch/cursor with full-row compare-and-swap. A stale row/token or invalid metadata
+leaves the row unchanged. Original activation evidence, operator pause and poll
+success/failure evidence are retained: recovery is **not a successful poll**.
+Explicitly paused mailboxes remain paused; other recovered rows are enabled.
+
+Same-epoch history replay also requires explicit confirmation, including rewinds
+below the original activation boundary:
+
+```sh
+papra-suite replay --mailbox-id MAILBOX_ID --from-uid 18412 --dry-run
+papra-suite replay --mailbox-id MAILBOX_ID --from-uid 18412 --confirm-replay
+# Omitting --from-uid explicitly replays the whole mailbox:
+papra-suite replay --mailbox-id MAILBOX_ID --confirm-replay
+```
+
+Dry-run is read-only, needs no confirmation, does not migrate or change journal
+mode, and previews only cursor/scope (not credentials). An old schema is refused
+without mutation. Unconfirmed mutation refuses before opening the writable store.
+Both confirmed replay and recovery acquire the existing `serve.lock` **before**
+writable Store/migration and retain it through commit (and recovery's fresh probe).
+`serve_running` means stop serve by your normal operator procedure first; do not
+remove the lock. Neither operation stops/restarts services or schedules workers.
+**The next serve start** picks up enabled rows, not an already-running poll loop
+or a promised next interval. Explicit operator pause is never cleared by replay.
+Content-sensitive deduplication still protects already ingested documents.
+
+These changes do not authorize live activation, production deployment or history
+replay. Dashboard, backup/restore, alert delivery and remaining launch gates are
+still pending. Checkpoint B awaits independent reviews of 08.
+
+### Read-only mailbox connection testing
+
+`test` opens the existing database read-only without migration, logs in, uses
+EXAMINE INBOX (not read-write SELECT), and always attempts logout, including after
+login/EXAMINE failure. It never UID SEARCH/FETCH/STORE/EXPUNGEs, changes message
+flags, advances cursors, or writes poll health/enabled state. Failures expose only
+fixed bounded failure codes, not server diagnostics. Success is connection evidence
+only, **not** ingestion readiness. `--ssl-mode ssl` (default, port 993) and
+`--ssl-mode starttls` use verified TLS; set `--port` explicitly as appropriate.
+`--ssl-mode plain` is an explicit unencrypted scratch-only option, never the default.
+`--poll-interval-s` must be positive; ports must be 1–65535.
+Passwords must be nonempty and contain no CR, LF or NUL command delimiters.
+They are not stripped or normalized: Unicode, spaces and tabs remain unchanged.
+Preservation is not proof of Unicode authentication support: stdlib `imaplib`'s
+LOGIN uses ASCII encoding by default and may reject non-ASCII credentials before
+transmission. The mocked login test proves unchanged credential delivery to the
+login boundary, not real Unicode authentication. Authentication negotiation is
+separate follow-up work; valid Unicode passwords are not rejected at onboarding.
+The same delimiter guard applies to username/password credentials from legacy or
+manually inserted rows before any IMAP connection. Host/user fields for new
+onboarding must also satisfy the existing nonempty, control-free validation.
+Interactive input fails with `password_unavailable` rather than falling back to
+echoed stdin; `--password-env NAME` remains available for noninteractive use.
+
+### Mailbox poll evidence
+
+`papra-suite mailboxes status` (or `--json` for one JSON document) reads the existing
+state store without creating or migrating it. Missing, corrupt or outdated stores
+produce a safe `unavailable` reason and exit 2; run `papra-suite check` separately
+for migrations. An empty mailbox list is `not_configured`, not a health success.
+Passwords and deployment secrets are excluded/redacted, including in legacy errors;
+new failure diagnostics are redacted before the storage bound. Legacy diagnostics at
+the 500-character storage cap (or longer) are withheld because they may already
+contain partial credentials; other error text is redacted, sanitized and bounded.
+Treat host/user/org metadata as operational data.
+
+The per-mailbox states describe persisted evidence only:
+
+| State | Meaning |
+|---|---|
+| `epoch_blocked` | Persisted epoch failure; highest priority even with operator pause or an inconsistent enabled bit. Explicit recovery required. |
+| `epoch_verification_pending_or_interrupted` | Durable verification interlock; owner activity is unknown. Interrupted verification requires manual confirmed recovery, never automatic replay. |
+| `never_polled` | No recorded completed poll or success. |
+| `unknownhistorical` | A poll timestamp exists but its latest outcome is unknown; migration does not invent historical outcomes. |
+| `healthy` | Enabled and the latest explicitly recorded completed poll succeeded. |
+| `failing` | Enabled and the latest explicitly recorded completed poll failed, even after replay clears retry counters/errors. |
+| `disabled_after_failures` | Disabled with at least three consecutive failures. |
+| `paused` | Disabled without that failure threshold. |
+
+`last_poll_at` is the **last completed poll attempt**, successful or failed, not an
+in-flight/start timestamp. `last_success_at` is the last known successful completed
+poll (including a successful idle poll); failure and replay retain it. The nullable
+`last_poll_succeeded` storage field records the latest completed outcome independently
+of timestamps: success sets true, failure sets false, and replay leaves it untouched.
+Only an actual subsequent successful poll restores `healthy` after failure. Migration
+006 leaves both new fields null for older rows, even with `last_poll_at`. Timestamps
+are observed persisted values: an enabled mailbox with an old success can still
+say `healthy`. Here healthy means the last completed poll outcome, **not current
+daemon liveness or freshness**. No staleness threshold or daemon-liveness inference
+is applied. A successful IMAP poll is not proof of end-to-end ingestion health.
+The allow-list pause indicator describes this CLI invocation's configuration, not
+verified configuration of a running daemon. No alert delivery is implemented here.
 
 `check` ends with one line — `events (last 24h): sender_denied=3, upload_failed=1`
 — because `check` is the command an operator already runs when something is wrong,
@@ -171,8 +532,17 @@ against it:
 `replay` is the answer to "I set the allow-list wrong for a week." Refused mail
 was retired but never deleted, so rewinding re-reads it, and Papra's content-hash
 dedup means already-ingested documents are not uploaded twice. It also
-re-enables a mailbox that repeated failures had disabled, and refuses to move the
+re-enables a legacy mailbox that repeated failures had disabled (never an explicit
+operator pause), and refuses to move the
 cursor forward.
+
+Mail attachment deduplication skips only on versioned, content-sensitive keys.
+Legacy metadata-only records remain inert for helper/API/assertion compatibility
+(one extra row per mailbox/message/name/size tuple); they never authorize a skip.
+Replaying legacy-only history may attempt an upload once; Papra's `409
+already_exists` is accepted as success and records the content key. Downgrading
+reintroduces the old same-name/same-size content-loss bug; retained legacy records
+do **not** make rollback safe.
 
 ### Where did my attachment go?
 
@@ -219,7 +589,9 @@ there.
 
 - **Nothing arrives, no errors** → run `check`. An empty allow-list pauses.
 - **A mailbox turned red** → three consecutive poll failures disabled it. The
-  stored error says why; `replay` clears the state and re-enables it.
+  stored error says why; confirmed offline replay clears ordinary retry state and
+  re-enables it unless explicitly paused. An epoch block instead requires the
+  fresh-epoch confirmation and explicit recovery scope described above.
 - **A specific message is missing** → `papra-suite events`. It says which uid was
   refused, skipped or failed and why; `replay` re-reads it once the cause is fixed.
 - **An attachment vanished** → `papra-suite events --kind attachment_unsupported`.
@@ -301,11 +673,10 @@ Three consequences worth knowing before it happens:
 `From:` text that was refused. Fix `PAPRA_ALLOWED_SENDERS`, then replay. The mail is
 still on the server, because a refusal marks it `\Seen` and never deletes it.
 
-`replay --from-uid N` re-reads mail **strictly after N**, so to get the message back
+`replay --confirm-replay --mailbox-id ID --from-uid N` re-reads mail **strictly after N**, so to get the message back
 whose row says `uid=18413`, pass `--from-uid 18412`. Passing `18413` is a valid
 rewind that does not re-read it — the one mistake this interface makes it easy to
-make. Omitting `--from-uid` re-reads the whole mailbox, which is the safe default
-when several messages were refused.
+make. Omitting `--from-uid` re-reads the whole mailbox, but still requires explicit confirmation. Use `--dry-run` first to inspect scope.
 
 The `uid` in a row is only meaningful together with the `uidvalidity` printed beside
 it. Quote both when you go looking for the message: after a mailbox rebuild the
@@ -323,7 +694,46 @@ absence of a row does **not** mean the document arrived — it is equally consis
 with success, with the 90-day window having passed, or with the event write having
 failed. For "is this document in Papra", ask Papra.
 
+### Extraction ownership preflight (host-side, read-only)
+
+Papra owns originals/orgs/tags/human editing; Kreuzakt is the intended sole
+extractor/search index. **Three potential content writers** exist: Papra's own
+extraction, the suite legacy OCR worker, and the Kreuzakt bridge. No suite flag
+turns off Papra extraction. The actual Papra variable on the measured pin is
+`DOCUMENTS_CONTENT_EXTRACTION_ENABLED=false`, not `CONTENT_EXTRACTION_ENABLED`.
+
+```sh
+PAPRA_LEGACY_WORKERS=false papra-suite preflight \
+  --papra-container papra-ai-assistant-papra-1 \
+  --papra-url http://127.0.0.1:12210 --json
+```
+
+Run on the Docker host with normal suite configuration. The identifier must be
+explicit; the URL must match that running container's direct published literal
+loopback HTTP binding. Local Unix-socket Docker CLI metadata plus pinned image
+identity, public `/api/config` build identity, actual container environment and a
+second stable inspection are required. Daemon reads pin the verified Unix endpoint
+(`--host`), not a mutable context name. Proof requires matching image-default
+entrypoint/command, working directory and user, no unmeasured mounts, and runtime
+startup/preload environment matching the trusted image. This pin declares no
+volumes: mounted topologies (even data-only mounts) currently fail closed rather
+than use a guessed safe allowlist. HTTP has a hard overall connect/headers/body
+deadline and bounded raw reads. This is actual configuration proof under those
+checked preconditions, **not unconditional application-memory proof**. Docker
+operator/host trust is assumed; no exec/process-environment reads are used. The public API has no extraction field;
+proxy/DNS/remote/unknown evidence cannot produce green. No auth is sent to HTTP,
+no Docker socket is exposed to the companion, and no config or service is changed.
+Only full disabled proof **and this invocation's legacy workers off** yields exit
+0; all enabled/unknown/unavailable evidence yields exit 2. Invocation config does
+not prove a running daemon's config. `check`/`check --json` stay network-free and
+unchanged; this new command is a point-in-time configuration check, not readiness,
+a startup gate, or queue-progress proof. See [ownership verification and limits](docs/extraction-ownership.md).
+
 ### One caveat over all three
+
+The following describes the existing content race when competing Papra extraction
+remains enabled. Slice10 verifies configuration only; it does not disable that
+writer or authorize the historical convergence/replacement behavior for production.
 
 **A content write to Papra is not known to be durable.** Papra runs its own content
 extraction on every upload and writes the same `content` column this pipeline writes
@@ -452,10 +862,10 @@ block the test compose uses, with the `ports:` key removed and nothing else chan
     platform: linux/amd64          # upstream publishes amd64 only; atlas is x86_64
     environment:
       DATA_DIR: /data
-      OCR_VLM_BASE_URL: "${OMLX_BASE_URL:-}"
+      OCR_VLM_BASE_URL: "${OMLX_BASE_URL:?Set approved HTTPS model URL with /v1; run model-preflight}"
       OCR_VLM_API_KEY: "${OMLX_API_KEY:-}"
       OCR_VLM_MODEL: "${OMLX_OCR_MODEL:-}"
-      OPENAI_BASE_URL: "${OMLX_BASE_URL:-}"
+      OPENAI_BASE_URL: "${OMLX_BASE_URL:?Set approved HTTPS model URL with /v1; run model-preflight}"
       OPENAI_API_KEY: "${OMLX_API_KEY:-}"
       METADATA_LLM_MODEL: "${OMLX_TEXT_MODEL:-}"
     volumes:
@@ -494,33 +904,45 @@ Three things this shape depends on, all of them cheap to get wrong:
   suite only. The test compose adds one thing the snippet above does not have —
   `127.0.0.1:12400` — solely because the test client is a host process; production has
   no listener, so its behaviour is the tested behaviour except for that socket.
-- **The `OMLX_*` variables must be set** to the Mac Studio's tailnet address (an IP or
-  an explicit host entry: container DNS will not resolve a MagicDNS name). Left empty,
-  Kreuzakt still starts and still answers, keyless — it just extracts text layers and
-  titles from filenames, which looks like a working index and is not one.
+- **`OMLX_BASE_URL` must explicitly be `https://omlx.snowy-byzantine.ts.net/v1`**
+  (the exact user-approved origin). Both model URL substitutions refuse unset or
+  empty values. Verify container DNS/routing for this hostname; do not substitute
+  an unapproved IP or another tailnet host. Run `model-preflight` against the
+  configured Kreuzakt to check both reported origins. Model names/keys still need
+  service-specific operational verification: keyless degraded text-layer/filename
+  extraction is not model readiness, and the baked-in cloud origin is not private.
+  This check introduces no new API key requirement.
 - **`kreuzakt-data` is disposable, by decision.** It holds Kreuzakt's copy of every
   original and its own queue; the documents and the index ledger live in Papra and in
   `state.db`. Losing the volume costs VLM minutes to rebuild, nothing else.
 
 ### One `serve` per `DATA_DIR`
 
-Two `serve` processes over one `DATA_DIR` is an **unsupported topology**, and the reason is
-seeded state rather than corruption. `serve` writes the shared policy rows —
-`index_content_delivery`, `index_metadata_delivery`, `legacy_workers`, and the two content-shrink
-rows — out of **its own** environment on every start (`_sync_settings_from_config`,
-`papra_suite/pipeline.py:614`, called once from the startup path at `:405`). So the two processes
-share one set of rows and whichever started last decides what the other obeys: measured 2026-11-21,
-rows hand-edited to `allow` and `0.10` read back `refuse` and `0.5` after one start with the default
-environment. `check` will not tell you a second process exists — its `content writer:` line is
-computed from its own `config.legacy_workers` (`papra_suite/__main__.py:453`), so it reports the
-policy it was configured with, not the one in force across the directory.
+`papra-suite serve` (and public `run_serve`, even with an injected store) takes an
+exclusive, nonblocking advisory `flock` on `DATA_DIR/serve.lock` **before** opening or
+migrating the state store or seeding settings from its environment. This prevents a
+second supported serving instance from overwriting the active instance's shared
+policy rows. Different data directories can serve independently.
 
-What is *not* the hazard, so nobody hunts for it in the wrong place: claiming is atomic across
-processes (`UPDATE jobs SET status = 'running' … WHERE id = ? AND status = 'pending'` with the
-rowcount deciding, `papra_suite/store.py:1174-1184`) and `bump_generation` runs under
-`BEGIN IMMEDIATE`. A second process does not corrupt the queue or the generation; the realistic way
-to reach this state at all is `docker compose up` twice with different environment, which is why the
-answer is a written rule and not a lock.
+A second instance refuses immediately with exit code **2** and a short stderr
+message: stop the existing instance or choose a different `DATA_DIR`. Filesystem or
+permission failures also exit 2, with a distinct message: check directory permissions
+and filesystem `flock` support. No retry loop or PID-based stale-lock decision is used.
+The lock remains held through graceful pipeline teardown and signal-handler restoration;
+exceptions, cancellation, process exit and SIGKILL release ownership via descriptor closure.
+
+**Never delete `serve.lock` to recover a lock.** It is intentionally persistent and
+may be empty; its presence does not mean a process is running. Unlinking/replacing it
+while a process holds the old inode can allow two owners. After a crash, simply restart:
+the kernel releases the lock without deleting the file. Keep the directory and lock
+file writable by the serving user.
+
+This is supported on Linux/macOS local filesystems and Docker volumes backed by a
+local filesystem with working shared `flock` semantics. It is **not a distributed lock**;
+NFS/network filesystems and multi-host deployments are not supported by this guarantee.
+It is advisory: direct `pipeline.serve` library calls and unrelated tools do not acquire
+it. `Store` itself is not locked, and diagnostic/read-only commands remain usable while
+serving (`check` also remains available, including its normal migration behavior).
 
 ### Publishing the index to an agent
 
@@ -1629,6 +2051,21 @@ Backfill walks the buckets this store knows — `orgs` plus whatever the ledger 
 has never heard of has to be named with `--org-id`.
 
 ### Documents that are too big
+
+Original-file downloads also have a client-side streaming cap: `PapraClient.download_file(...,
+max_bytes=...)` accepts a keyword-only positive integer, defaulting to 100 MiB, and still returns
+`bytes`. Declared oversize is refused before reading; missing or understated lengths cannot bypass
+the actual-byte cap. Oversized successful responses raise `DocumentTooLarge`, a `PapraError`
+subclass with `limit` and `size`, with `exceeds max_bytes=...`, and are not retried. Error responses
+retain generic `PapraError` handling: their body size is not evidence about the original file.
+Downloads request identity encoding and refuse nonidentity `Content-Encoding` before reading,
+trading compressed-transfer support for protection against decompression allocations. Error-body
+previews are bounded to 200 bytes (at most 200 displayed characters), not drained for retries.
+Indexing, OCR, sweep, and CLI hash-fallback callers pass the configured
+`PAPRA_MAX_DOCUMENT_BYTES` limit. Reconciliation and backfill record typed oversize refusals and
+continue to later documents; other download failures retain their existing error paths.
+Recorded sizes can be advisory declared lengths, completed-file sizes, or streamed byte-count
+**lower bounds**: a refused stream stops early, so its observed count is not the full file size.
 
 `PAPRA_MAX_DOCUMENT_BYTES` is the ceiling, default `104857600` (100 MiB). It is one number serving
 two consumers: the bytes the OCR worker will pull into memory to render, and whether a document is

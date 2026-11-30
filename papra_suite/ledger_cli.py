@@ -49,7 +49,7 @@ from papra_suite.indexing import (
 )
 from papra_suite.kreuzakt_client import KreuzaktClient, KreuzaktError
 from papra_suite.oversized import record_oversized_skip
-from papra_suite.papra_client import PapraClient, PapraError
+from papra_suite.papra_client import DocumentTooLarge, PapraClient, PapraError
 from papra_suite.pipeline import OCR_MAX_DOCUMENT_BYTES, _is_pdf, enqueue_index_job
 from papra_suite.store import DELIVERY_MAX_FAILURES, Store
 from papra_suite.store import _now as _store_now
@@ -318,7 +318,14 @@ async def _enrol_one(store: Store, papra, row, generation: int,
         return
     file_hash = record.get("originalSha256Hash")
     if not file_hash:
-        body = await papra.download_file(row.papra_org_id, row.papra_document_id)
+        try:
+            body = await papra.download_file(
+                row.papra_org_id, row.papra_document_id, max_bytes=max_document_bytes)
+        except DocumentTooLarge as error:
+            _refuse_oversized(store, result, where=where, org=row.papra_org_id,
+                              document_id=row.papra_document_id, size=error.size,
+                              limit=error.limit)
+            return
         if len(body) > max_document_bytes:
             _refuse_oversized(store, result, where=where, org=row.papra_org_id,
                               document_id=row.papra_document_id, size=len(body),

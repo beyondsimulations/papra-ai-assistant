@@ -43,3 +43,42 @@ def _isolate_root_logger():
     yield
     root.handlers[:] = saved_handlers
     root.setLevel(saved_level)
+
+
+@pytest.fixture(autouse=True)
+def _forbid_production_model_network(monkeypatch):
+    """Fixture URL maintenance must NEVER send test documents to the real model.
+
+    Keep the hostname literal independent of the policy constant, which a handful
+    of loopback FakeLLMServer tests temporarily replace. MockTransport does no DNS.
+    Other authorized scratch stack networking is untouched.
+    """
+    import socket
+
+    original_resolve = socket.getaddrinfo
+    original_connect = socket.socket.connect
+    original_connect_ex = socket.socket.connect_ex
+
+    def guard(host):
+        if isinstance(host, bytes):
+            host = host.decode('ascii', errors='replace')
+        if isinstance(host, str) and host.lower().rstrip('.') == 'omlx.snowy-byzantine.ts.net':
+            raise AssertionError('production model network forbidden')
+
+    def resolve(host, *args, **kwargs):
+        guard(host)
+        return original_resolve(host, *args, **kwargs)
+
+    def connect(sock, address):
+        if isinstance(address, tuple):
+            guard(address[0])
+        return original_connect(sock, address)
+
+    def connect_ex(sock, address):
+        if isinstance(address, tuple):
+            guard(address[0])
+        return original_connect_ex(sock, address)
+
+    monkeypatch.setattr(socket, 'getaddrinfo', resolve)
+    monkeypatch.setattr(socket.socket, 'connect', connect)
+    monkeypatch.setattr(socket.socket, 'connect_ex', connect_ex)

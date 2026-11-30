@@ -1,12 +1,13 @@
 import asyncio
 import imaplib
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 import pytest
 
 from papra_suite.allowlist import PERMISSION, extract_from_field, parse_allowlist
-from papra_suite.mail import FetchBatch, MailboxSession, PollResult, poll_mailbox_once
+from papra_suite.mail import FetchBatch, MailboxSession, PollResult
+from papra_suite.mail import poll_mailbox_once as _poll_mailbox_once
 from papra_suite.store import Mailbox, Org, Store
 from tests.test_mail_session import FakeImap
 
@@ -30,6 +31,20 @@ ORG = Org(id="org_local", papra_org_id="org_papra", name="Test")
 # own list; everything else just needs to get past the gate to reach the mail
 # pipeline under test.
 ALLOW = parse_allowlist("x.com")
+
+
+async def poll_mailbox_once(store, client, mailbox, org, *, allowlist):
+    # Test setup only: preserve fixture IDs/state without overwriting a newer row.
+    if store.get_mailbox(mailbox.id) is None:
+        with store._conn:
+            store._conn.execute(
+                "INSERT OR IGNORE INTO orgs (id, papra_org_id, name) VALUES (?, ?, ?)",
+                (org.id, org.papra_org_id, org.name))
+            snapshot = asdict(mailbox)
+            store._conn.execute(
+                "INSERT OR IGNORE INTO mailboxes (" + ",".join(snapshot) + ") VALUES ("
+                + ",".join("?" for _ in snapshot) + ")", tuple(snapshot.values()))
+    return await _poll_mailbox_once(store, client, mailbox, org, allowlist=allowlist)
 
 
 async def poll_with_allow_list(store, client, mailbox, org):
@@ -151,8 +166,7 @@ async def test_poll_uploads_pdf_and_enqueues_ocr(store, monkeypatch):
     assert job.document_id == "doc_0" and job.content_hash == \
         __import__("papra_suite.mail", fromlist=["compute_file_hash"]).compute_file_hash(b"%PDF-1")
     assert store.document_seen("org_papra", "doc_0")
-    # mb1 is an in-memory fixture (not persisted); poller state is asserted
-    # via the result and the session, and via the persisted-state tests below
+    # The fixture is persisted before polling; session and pipeline effects stay asserted.
     assert session.seen == [1]
     assert session.deleted == []
 
@@ -224,11 +238,171 @@ async def test_poll_dedup_prevents_double_upload(store, monkeypatch):
     client = StubClient()
 
     await poll_with_allow_list(store, client, make_mailbox(), ORG)
-    # same message again (e.g. failed upload of a LATER message kept it fetchable)
+    # Explicit replay must exercise dedup, not an empty poll past the cursor.
+    store.reset_mailbox_cursor("mb1", confirmed=True)
     result = await poll_with_allow_list(store, client, make_mailbox(), ORG)
 
     assert result.documents_uploaded == 0
     assert len(client.uploads) == 1
+
+
+async def test_poll_same_name_same_size_distinct_bytes_upload_and_enqueue(store, monkeypatch):
+    contents = [b"%PDF-1", b"%PDF-2"]
+    session = FakeSession(raws=[(1, build_raw(
+        attachments=[("same.pdf", content) for content in contents],
+    ))])
+    monkeypatch.setattr("papra_suite.mail.MailboxSession", lambda **kw: session)
+    client = StubClient()
+
+    result = await poll_with_allow_list(store, client, make_mailbox(), ORG)
+
+    assert result.documents_uploaded == 2
+    assert client.uploads == [("org_papra", "same.pdf", content) for content in contents]
+    assert {job.document_id for job in store.list_jobs()} == {"doc_0", "doc_1"}
+
+    store.reset_mailbox_cursor("mb1", confirmed=True)
+    replay = await poll_with_allow_list(store, client, make_mailbox(), ORG)
+    assert replay.messages_scanned == 1
+    assert replay.documents_uploaded == 0
+    assert len(client.uploads) == 2
+    assert len(store.list_jobs()) == 2
+
+
+@pytest.mark.parametrize("message_id", [None, "<reused@x>"])
+async def test_poll_reused_or_missing_message_id_keeps_distinct_content(
+    store, monkeypatch, message_id,
+):
+    session = FakeSession(raws=[
+        (uid, build_raw(message_id=message_id, attachments=[("same.pdf", content)]))
+        for uid, content in [(1, b"%PDF-1"), (2, b"%PDF-2")]
+    ])
+    monkeypatch.setattr("papra_suite.mail.MailboxSession", lambda **kw: session)
+    client = StubClient()
+
+    result = await poll_with_allow_list(store, client, make_mailbox(), ORG)
+    store.reset_mailbox_cursor("mb1", confirmed=True)
+    replay = await poll_with_allow_list(store, client, make_mailbox(), ORG)
+    assert replay.messages_scanned == 2
+
+    assert result.documents_uploaded == 2
+    assert replay.documents_uploaded == 0
+    assert [content for _, _, content in client.uploads] == [b"%PDF-1", b"%PDF-2"]
+    assert len(store.list_jobs()) == 2
+
+
+@pytest.mark.parametrize("content", [b"%PDF-1", b"%PDF-2"])
+async def test_poll_legacy_key_alone_never_authorizes_skip(store, monkeypatch, content):
+    from papra_suite.mail import dedup_hash
+
+    # This row could have been written for %PDF-1 by an older version. Neither
+    # identical nor different bytes may be assumed ingested from metadata alone.
+    legacy_key = dedup_hash("mb1", "<m1@x>", "same.pdf", len(b"%PDF-1"))
+    store.add_dedup(legacy_key)
+    session = FakeSession(raws=[(1, build_raw(attachments=[("same.pdf", content)]))])
+    monkeypatch.setattr("papra_suite.mail.MailboxSession", lambda **kw: session)
+    client = StubClient()
+
+    first = await poll_with_allow_list(store, client, make_mailbox(), ORG)
+    store.reset_mailbox_cursor("mb1", confirmed=True)
+    replay = await poll_with_allow_list(store, client, make_mailbox(), ORG)
+    assert replay.messages_scanned == 1
+
+    assert first.documents_uploaded == 1
+    assert replay.documents_uploaded == 0
+    assert client.uploads == [("org_papra", "same.pdf", content)]
+    assert len(store.list_jobs()) == 1
+    assert store.dedup_exists(legacy_key)
+
+
+async def test_poll_same_metadata_partial_failure_retries_only_failed_content(store, monkeypatch):
+    from papra_suite.papra_client import PapraError
+
+    class RetryClient(StubClient):
+        def __init__(self):
+            super().__init__()
+            self.attempts = []
+
+        async def create_document(self, org_id, filename, content):
+            self.attempts.append(content)
+            if content == b"%PDF-2" and self.attempts.count(content) == 1:
+                raise PapraError("temporary failure", 500)
+            return await super().create_document(org_id, filename, content)
+
+    session = FakeSession(raws=[(1, build_raw(attachments=[
+        ("same.pdf", b"%PDF-1"), ("same.pdf", b"%PDF-2"),
+    ]))])
+    monkeypatch.setattr("papra_suite.mail.MailboxSession", lambda **kw: session)
+    client = RetryClient()
+
+    first = await poll_with_allow_list(store, client, make_mailbox(), ORG)
+    assert first.documents_uploaded == 1 and first.messages_failed == 1
+    assert session.seen == []
+    second = await poll_with_allow_list(store, client, make_mailbox(), ORG)
+    assert second.documents_uploaded == 1 and second.messages_failed == 0
+    store.reset_mailbox_cursor("mb1", confirmed=True)
+    third = await poll_with_allow_list(store, client, make_mailbox(), ORG)
+    assert third.messages_scanned == 1
+    assert third.documents_uploaded == 0
+    assert client.attempts == [b"%PDF-1", b"%PDF-2", b"%PDF-2"]
+    assert len(store.list_jobs()) == 2
+
+
+async def test_poll_409_records_content_key_and_skips_only_matching_replay(store, monkeypatch):
+    from papra_suite.mail import dedup_hash
+    from papra_suite.papra_client import PapraError
+
+    class ConflictClient(StubClient):
+        def __init__(self):
+            super().__init__()
+            self.attempts = []
+
+        async def create_document(self, org_id, filename, content):
+            self.attempts.append(content)
+            if content == b"%PDF-1":
+                raise PapraError("document.already_exists", 409)
+            return await super().create_document(org_id, filename, content)
+
+    session = FakeSession(raws=[(1, build_raw(attachments=[("same.pdf", b"%PDF-1")]))])
+    monkeypatch.setattr("papra_suite.mail.MailboxSession", lambda **kw: session)
+    client = ConflictClient()
+    for attempt in range(2):
+        if attempt:
+            store.reset_mailbox_cursor("mb1", confirmed=True)
+        result = await poll_with_allow_list(store, client, make_mailbox(), ORG)
+        assert result.messages_scanned == 1
+        assert result.documents_uploaded == 0 and result.messages_failed == 0
+    assert client.attempts == [b"%PDF-1"]
+    assert store.list_jobs() == []
+    assert store.dedup_exists(dedup_hash("mb1", "<m1@x>", "same.pdf", 6))
+
+    session.raws = [(1, build_raw(attachments=[("same.pdf", b"%PDF-2")]))]
+    store.reset_mailbox_cursor("mb1", confirmed=True)  # explicit replay setup
+    result = await poll_with_allow_list(store, client, make_mailbox(), ORG)
+    assert result.documents_uploaded == 1
+    assert client.attempts == [b"%PDF-1", b"%PDF-2"]
+    assert len(store.list_jobs()) == 1
+
+
+async def test_poll_hashes_each_attachment_once_and_reuses_hash_for_job(store, monkeypatch):
+    from papra_suite.mail import compute_file_hash
+
+    hashed = []
+
+    def track_hash(content):
+        hashed.append(content)
+        return compute_file_hash(content)
+
+    session = FakeSession(raws=[(1, build_raw())])
+    monkeypatch.setattr("papra_suite.mail.MailboxSession", lambda **kw: session)
+    monkeypatch.setattr("papra_suite.mail.compute_file_hash", track_hash)
+    client = StubClient()
+    await poll_with_allow_list(store, client, make_mailbox(), ORG)
+    store.reset_mailbox_cursor("mb1", confirmed=True)  # hash the replay, not an empty poll
+    await poll_with_allow_list(store, client, make_mailbox(), ORG)
+
+    assert hashed == [b"%PDF-1", b"%PDF-1"]
+    job, = store.list_jobs()
+    assert job.content_hash == compute_file_hash(b"%PDF-1")
 
 
 async def test_poll_upload_failure_does_not_advance_last_seen(store, monkeypatch):
@@ -269,7 +443,7 @@ async def test_poll_delete_not_triggered_on_upload_failure(store, monkeypatch):
     assert session.seen == []
 
 
-async def test_poll_uidvalidity_change_rescans(store, monkeypatch):
+async def test_poll_uidvalidity_change_blocks_without_fetch(store, monkeypatch):
     session = FakeSession(uidvalidity="222", raws=[(1, build_raw())])
     monkeypatch.setattr("papra_suite.mail.MailboxSession", lambda **kw: session)
 
@@ -278,7 +452,10 @@ async def test_poll_uidvalidity_change_rescans(store, monkeypatch):
         store, StubClient(), make_mailbox(last_seen_uid=5, uidvalidity="111"), ORG
     )
 
-    assert result.documents_uploaded == 1   # uid 1 re-fetched despite last_seen 5
+    assert result.documents_uploaded == result.messages_scanned == 0
+    assert result.ingestion_paused and result.error == "uidvalidity_changed"
+    assert session.raws_read == session.header_checked == session.seen == session.deleted == []
+    assert session.closed
 
 
 async def test_poll_connection_failure_records_error_not_crash(store, monkeypatch):
@@ -355,7 +532,7 @@ async def test_upload_failure_freezes_last_seen_prefix(store, monkeypatch):
     assert second.documents_uploaded == 0  # good.pdf dedup-skipped
 
 
-async def test_rescan_failure_persists_zero_last_seen(store, monkeypatch):
+async def test_epoch_change_preserves_previous_cursor_epoch_and_success(store, monkeypatch):
     org_id = store.create_org(papra_org_id="org_papra", name="Test")
     mailbox_id = store.create_mailbox(
         org_id=org_id, host="imap.test", port=993, username="u", password="p"
@@ -372,13 +549,18 @@ async def test_rescan_failure_persists_zero_last_seen(store, monkeypatch):
 
     org = store.get_org(org_id)
     mailbox = store.get_mailbox(mailbox_id)
-    await poll_with_allow_list(store, client, mailbox, org)
+    result = await poll_with_allow_list(store, client, mailbox, org)
 
-    # rescan saw nothing succeed: stale pre-rescan uid 5 must NOT be
-    # restored — persist 0 so the failed message stays re-fetchable
     updated = store.get_mailbox(mailbox_id)
-    assert updated.last_seen_uid == 0
-    assert updated.uidvalidity == "222"
+    assert result.ingestion_paused and result.error == "uidvalidity_changed"
+    assert result.documents_uploaded == result.messages_scanned == 0
+    assert client.uploads == []
+    assert session.raws_read == session.header_checked == session.seen == session.deleted == []
+    assert updated.last_seen_uid == 5
+    assert updated.uidvalidity == "111"
+    assert updated.last_success_at == mailbox.last_success_at
+    assert updated.epoch_block_reason == "uidvalidity_changed"
+    assert not updated.enabled and updated.last_poll_succeeded is False
 
 
 async def test_poll_parses_messages_off_the_event_loop(store, monkeypatch):
@@ -1071,7 +1253,7 @@ async def test_replay_after_fixing_the_allow_list_ingests_once_and_never_twice(
     assert store.get_mailbox(mailbox_id).last_seen_uid == 1
 
     # 2. the operator adds the sender and rewinds
-    store.reset_mailbox_cursor(mailbox_id)
+    store.reset_mailbox_cursor(mailbox_id, confirmed=True)
 
     # 3. ingested
     _session, client, second = await poll("x.com, other.net")
@@ -1079,7 +1261,7 @@ async def test_replay_after_fixing_the_allow_list_ingests_once_and_never_twice(
     assert second.senders_denied == 0
 
     # 4. a second replay must not create a second copy
-    store.reset_mailbox_cursor(mailbox_id)
+    store.reset_mailbox_cursor(mailbox_id, confirmed=True)
     _session, client, third = await poll("x.com, other.net")
     assert client.uploads == []
     assert third.documents_uploaded == 0
@@ -1094,7 +1276,7 @@ async def test_replay_refuses_to_move_the_cursor_forward(store):
     store.record_poll_success(mailbox_id, last_seen_uid=50, uidvalidity="111")
 
     with pytest.raises(ValueError) as excinfo:
-        store.reset_mailbox_cursor(mailbox_id, from_uid=60)
+        store.reset_mailbox_cursor(mailbox_id, confirmed=True, from_uid=60)
 
     assert "forward" in str(excinfo.value)
     assert store.get_mailbox(mailbox_id).last_seen_uid == 50
@@ -1109,7 +1291,7 @@ async def test_replay_re_enables_a_mailbox_disabled_by_repeated_failures(store):
         store.record_poll_failure(mailbox_id, "unreadable fetch response")
     assert store.get_mailbox(mailbox_id).enabled is False
 
-    store.reset_mailbox_cursor(mailbox_id)
+    store.reset_mailbox_cursor(mailbox_id, confirmed=True)
 
     revived = store.get_mailbox(mailbox_id)
     assert revived.enabled is True
@@ -1340,3 +1522,23 @@ async def test_a_rejected_kind_costs_a_row_and_not_the_poll(store, monkeypatch, 
                                         store.get_org(org_id))
     assert result.error is None and result.documents_uploaded == 1
     assert store.get_mailbox(mailbox_id).last_seen_uid == 1
+
+
+def test_record_failure_logs_even_when_persistence_succeeds(tmp_path, caplog):
+    from papra_suite.logging_setup import SECRET_REGISTRY
+    from papra_suite.mail import _record_failure_quietly
+    store = Store(tmp_path / "state.db")
+    store.migrate()
+    org = store.create_org(papra_org_id="remote", name="Org")
+    mailbox = store.create_mailbox(org_id=org, host="imap.test", port=993,
+                                   username="u", password="failure-private")
+    SECRET_REGISTRY.add("failure-private")
+    with caplog.at_level("WARNING", logger="papra_suite.mail"):
+        _record_failure_quietly(store, mailbox, "failure-private\n\x1b" + "x" * 1000)
+    assert store.get_mailbox(mailbox).consecutive_failures == 1
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert "poll failed" in message and mailbox in message
+    assert "failure-private" not in message and "\n" not in message and "\x1b" not in message
+    assert len(message) < 400
+    store.close()
