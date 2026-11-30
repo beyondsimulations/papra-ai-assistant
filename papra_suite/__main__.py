@@ -755,10 +755,6 @@ def main() -> int:
 
     orgs_cli.add_subparser(sub)
 
-    from papra_suite import preflight
-
-    preflight.add_subparser(sub)
-
     from papra_suite import model_policy
 
     model_policy.add_subparser(sub)
@@ -770,7 +766,7 @@ def main() -> int:
     except ConfigError as error:
         # New mailbox operations never render config values: malformed unrelated
         # settings can contain credentials too, before a registry can be built.
-        if (args.command in {"preflight", "model-preflight", "orgs"}
+        if (args.command in {"model-preflight", "orgs"}
                 or (args.command == "mailboxes" and args.mailboxes_command != "status")):
             print("configuration error: invalid_configuration", file=sys.stderr)
         else:
@@ -854,9 +850,6 @@ def main() -> int:
 
     if args.command == "model-preflight":
         return model_policy.run_model_preflight(config, args)
-
-    if args.command == "preflight":
-        return preflight.run_preflight(config, args)
 
     if args.command == "replay":
         from papra_suite.replay_cli import run_replay

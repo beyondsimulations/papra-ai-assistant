@@ -228,10 +228,7 @@ intake path. Registration itself queues no work. This command is explicit local
 opt-in, not automatic production enrolment or deployment approval. ROADMAP 11 is
 **REVIEWED DONE** (11a and 11b); see
 [direct-upload evidence](tasks/direct-upload-evidence.md).
-Extraction ownership and preflight limitations are unchanged: **V-ops runtime
-ownership proof remains BLOCKED / unknown**; see
-[ownership verification and limits](docs/extraction-ownership.md). No runtime
-ownership verification or production-readiness claim follows from registration.
+No runtime ownership verification or production-readiness claim follows from registration.
 
 ### Direct-upload discovery limits and retries (11b)
 
@@ -694,46 +691,19 @@ absence of a row does **not** mean the document arrived — it is equally consis
 with success, with the 90-day window having passed, or with the event write having
 failed. For "is this document in Papra", ask Papra.
 
-### Extraction ownership preflight (host-side, read-only)
+### Disabling Papra's built-in extraction
 
 Papra owns originals/orgs/tags/human editing; Kreuzakt is the intended sole
 extractor/search index. **Three potential content writers** exist: Papra's own
 extraction, the suite legacy OCR worker, and the Kreuzakt bridge. No suite flag
-turns off Papra extraction. The actual Papra variable on the measured pin is
-`DOCUMENTS_CONTENT_EXTRACTION_ENABLED=false`, not `CONTENT_EXTRACTION_ENABLED`.
-
-```sh
-PAPRA_LEGACY_WORKERS=false papra-suite preflight \
-  --papra-container papra-ai-assistant-papra-1 \
-  --papra-url http://127.0.0.1:12210 --json
-```
-
-Run on the Docker host with normal suite configuration. The identifier must be
-explicit; the URL must match that running container's direct published literal
-loopback HTTP binding. Local Unix-socket Docker CLI metadata plus pinned image
-identity, public `/api/config` build identity, actual container environment and a
-second stable inspection are required. Daemon reads pin the verified Unix endpoint
-(`--host`), not a mutable context name. Proof requires matching image-default
-entrypoint/command, working directory and user, no unmeasured mounts, and runtime
-startup/preload environment matching the trusted image. This pin declares no
-volumes: mounted topologies (even data-only mounts) currently fail closed rather
-than use a guessed safe allowlist. HTTP has a hard overall connect/headers/body
-deadline and bounded raw reads. This is actual configuration proof under those
-checked preconditions, **not unconditional application-memory proof**. Docker
-operator/host trust is assumed; no exec/process-environment reads are used. The public API has no extraction field;
-proxy/DNS/remote/unknown evidence cannot produce green. No auth is sent to HTTP,
-no Docker socket is exposed to the companion, and no config or service is changed.
-Only full disabled proof **and this invocation's legacy workers off** yields exit
-0; all enabled/unknown/unavailable evidence yields exit 2. Invocation config does
-not prove a running daemon's config. `check`/`check --json` stay network-free and
-unchanged; this new command is a point-in-time configuration check, not readiness,
-a startup gate, or queue-progress proof. See [ownership verification and limits](docs/extraction-ownership.md).
+turns off Papra's built-in extraction; disable it via
+`DOCUMENTS_CONTENT_EXTRACTION_ENABLED=false` (not `CONTENT_EXTRACTION_ENABLED`)
+in Compose.
 
 ### One caveat over all three
 
 The following describes the existing content race when competing Papra extraction
-remains enabled. Slice10 verifies configuration only; it does not disable that
-writer or authorize the historical convergence/replacement behavior for production.
+remains enabled.
 
 **A content write to Papra is not known to be durable.** Papra runs its own content
 extraction on every upload and writes the same `content` column this pipeline writes

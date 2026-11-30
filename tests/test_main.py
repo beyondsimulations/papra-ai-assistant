@@ -1201,3 +1201,18 @@ def test_serve_lock_filesystem_refusal_exit_two(tmp_path, monkeypatch, capsys):
     assert "already serving" not in stderr
     assert "Traceback" not in stderr
     assert not (tmp_path / "state.db").exists()
+
+
+def test_preflight_subcommand_is_not_registered(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["papra-suite", "preflight", "--help"])
+    with pytest.raises(SystemExit) as excinfo:
+        main()
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "invalid choice: 'preflight'" in err
+
+    monkeypatch.setattr(sys, "argv", ["papra-suite", "model-preflight", "--help"])
+    with pytest.raises(SystemExit) as model_exc:
+        main()
+    assert model_exc.value.code == 0
+    assert "model-preflight" in capsys.readouterr().out
