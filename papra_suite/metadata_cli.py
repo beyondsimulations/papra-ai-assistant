@@ -40,6 +40,7 @@ import asyncio
 import sys
 
 from papra_suite.indexing import (
+    LAUNCH_METADATA_FIELDS,
     METADATA_FIELDS,
     METADATA_PROTECTED,
     METADATA_WRITTEN,
@@ -89,8 +90,9 @@ def add_subparser(subparsers) -> None:
     parser.add_argument("--document-id", default=None,
                         help="only this Papra document")
     parser.add_argument("--field", choices=METADATA_FIELDS, default=None,
-                        help="only this field (default: name, date and notes). `content` is "
-                             "not a metadata field and has its own flag")
+                        help="only this field (default: name at launch; pass date or notes "
+                             "explicitly to deliver them). `content` is not a metadata field "
+                             "and has its own flag")
     parser.add_argument("--dry-run", action="store_true",
                         help="report the verdicts and change nothing, not even protection")
     parser.add_argument("--yes-i-mean-it", action="store_true",
@@ -132,8 +134,8 @@ def _scope_label(args) -> str:
     return f"organization {args.org_id}" if args.org_id else "every organization"
 
 
-def _fields_label(field: str | None) -> str:
-    return field if field else ", ".join(METADATA_FIELDS)
+def _fields_label(field: str | None, *, default_fields=METADATA_FIELDS) -> str:
+    return field if field else ", ".join(default_fields)
 
 
 def _restore_auto(store: Store, args) -> int:
@@ -207,7 +209,8 @@ def _only_org(store: Store) -> str:
 def _deliver(config, args, store: Store, papra, kreuzakt) -> int:
     """Walk the scope, one PATCH per reference at most, and report every verdict."""
     if args.force and not args.yes_i_mean_it:
-        print(f"would deliver [{_fields_label(args.field)}] in {_scope_label(args)}, "
+        label = _fields_label(args.field, default_fields=LAUNCH_METADATA_FIELDS)
+        print(f"would deliver [{label}] in {_scope_label(args)}, "
               "overwriting values a human wrote")
         print("not run: --force overwrites protection, which is the one thing here that "
               "destroys a user's text. Add --yes-i-mean-it, or use --dry-run to see the "
@@ -231,7 +234,7 @@ def _deliver(config, args, store: Store, papra, kreuzakt) -> int:
         print(f"nothing to deliver: no indexed reference in {_scope_label(args)}")
         return EXIT_OK
 
-    fields = (args.field,) if args.field else None
+    fields = (args.field,) if args.field else LAUNCH_METADATA_FIELDS
     # The epoch travels with the scope it selected. `_walk` must not ask the store what the epoch
     # is now: the value read here is the only one that describes these rows, and a rebuild in the
     # gap between choosing the work and starting it would otherwise be relabelled as the run's own

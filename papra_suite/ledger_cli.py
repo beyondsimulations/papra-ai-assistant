@@ -131,7 +131,7 @@ class RebuildResult:
         return not (self.unledgered and not self.enrolment_attempted)
 
 
-def _enqueue_index(store: Store, *, org: str, document_id: str, file_hash: str, name: str,
+def _enqueue_index(store: Store, *, org: str, document_id: str, file_hash: str, name: str | None,
                    mime: str, ingested_via: str) -> str:
     """Queue one document through the intake path, index job only.
 
@@ -225,7 +225,7 @@ async def reconcile_generation(store: Store, *, papra=None,
         for ref in refs:
             job_id = _enqueue_index(
                 store, org=ref.papra_org_id, document_id=ref.papra_document_id,
-                file_hash=ref.file_hash, name=ref.papra_original_name or ref.papra_document_id,
+                file_hash=ref.file_hash, name=ref.papra_original_name,
                 mime=PDF_MIME, ingested_via=RECONCILE_INGESTED_VIA)
             if job_id:
                 result.requeued += 1
@@ -332,9 +332,14 @@ async def _enrol_one(store: Store, papra, row, generation: int,
                               limit=max_document_bytes)
             return
         file_hash = hashlib.sha256(body).hexdigest()
+    raw_name = record.get("name")
+    baseline_name = (
+        raw_name if (isinstance(raw_name, str) and raw_name.strip())
+        else (row.name if (isinstance(row.name, str) and row.name.strip()) else None)
+    )
     job_id = _enqueue_index(
         store, org=row.papra_org_id, document_id=row.papra_document_id, file_hash=file_hash,
-        name=record.get("name") or row.name or row.papra_document_id,
+        name=baseline_name,
         mime=record.get("mimeType") or PDF_MIME,
         ingested_via=row.ingested_via or RECONCILE_INGESTED_VIA)
     if not job_id:

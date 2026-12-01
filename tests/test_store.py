@@ -1061,11 +1061,11 @@ def test_upgrade_from_001_adds_ingest_events_and_keeps_rows(tmp_path):
     store.migrate()
     try:
         # 005 (the refused-write history) is the migration this path now runs, so the
-        # expected value moved 4 -> 5 when it landed. Migrations 006–009 bump it
-        # to 9: that is the intended signal, and pinning the literal rather than
+        # expected value moved 4 -> 5 when it landed. Migrations 006–010 bump it
+        # to 10: that is the intended signal, and pinning the literal rather than
         # len(MIGRATIONS) is the whole point — a test that tracked the list length could
         # not notice a migration that never ran.
-        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 10
         tables = {row[0] for row in store._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         assert "ingest_events" in tables

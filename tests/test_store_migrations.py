@@ -435,7 +435,7 @@ def test_migration_005_adds_the_refused_write_history(tmp_path):
     store = Store(db_path)
     store.migrate()
     try:
-        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 10
         columns = {row["name"]: row for row in
                    store._conn.execute("PRAGMA table_info(index_ledger)")}
         assert columns["delivery_failures"]["notnull"] == 1
@@ -507,7 +507,7 @@ def test_failed_migration_005_leaves_nothing_behind_and_can_be_retried(tmp_path,
     store = Store(db_path)
     try:
         store.migrate()
-        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 10
     finally:
         store.close()
 
@@ -529,7 +529,7 @@ def test_migration_006_preserves_mailbox_history_without_inventing_success(tmp_p
     assert "last_poll_succeeded" not in before
     store.migrate()
     after = dict(store._conn.execute("SELECT * FROM mailboxes").fetchone())
-    assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 10
     assert after.pop("operator_paused") == 0
     for field in ("activated_at", "activation_uidvalidity", "activation_uid_next",
                       "epoch_block_reason", "epoch_block_observed", "epoch_blocked_at",
@@ -547,3 +547,78 @@ def test_migration_006_preserves_mailbox_history_without_inventing_success(tmp_p
     assert outcome_column["notnull"] == 0
     assert store.get_mailbox(mailbox).last_poll_succeeded is None
     store.close()
+
+
+def test_migration_010_adds_content_conflicts_and_protection(tmp_path):
+    """010 adds content protection and conflict metadata columns with safe defaults."""
+    db_path = tmp_path / "v9.sqlite"
+    build_store_at_version(db_path, 9)
+    seed_ledger_row_at_004(db_path, delivered_sha="be" * 32)
+
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        before = {row[1] for row in conn.execute("PRAGMA table_info(index_ledger)")}
+        for col in ("content_protected", "content_conflict_at",
+                    "content_conflict_held_sha", "content_conflict_new_sha"):
+            assert col not in before
+
+    store = Store(db_path)
+    store.migrate()
+    try:
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        columns = {row["name"]: row for row in
+                   store._conn.execute("PRAGMA table_info(index_ledger)")}
+        assert columns["content_protected"]["notnull"] == 1
+        assert columns["content_protected"]["dflt_value"] == "0"
+        for col in ("content_conflict_at", "content_conflict_held_sha",
+                    "content_conflict_new_sha"):
+            assert col in columns and columns[col]["notnull"] == 0
+
+        ref = store.ledger_get("org_1", "doc_survivor")
+        assert ref.content_protected is False
+        assert ref.content_conflict_at is None
+        assert ref.content_conflict_held_sha is None
+        assert ref.content_conflict_new_sha is None
+
+        store.ledger_record_content_conflict(
+            "org_1", "doc_survivor", held_sha="11" * 32, new_sha="22" * 32,
+        )
+        assert len(store.ledger_list_content_conflicts()) == 1
+        assert store.ledger_resolve_content_keep_papra("org_1", "doc_survivor") is True
+        after = store.ledger_get("org_1", "doc_survivor")
+        assert after.content_protected is True
+        assert after.content_conflict_at is None
+    finally:
+        store.close()
+
+
+def test_failed_migration_010_leaves_nothing_behind_and_can_be_retried(tmp_path, monkeypatch):
+    db_path = tmp_path / "v9_retry.sqlite"
+    build_store_at_version(db_path, 9)
+    real = store_module._migration_010_content_conflicts
+
+    def exploding(conn):
+        real(conn)
+        raise RuntimeError("simulated: failure after 010 columns")
+
+    monkeypatch.setattr(store_module, "MIGRATIONS",
+                        [*store_module.MIGRATIONS[:9], exploding])
+    store = Store(db_path)
+    try:
+        with pytest.raises(RuntimeError, match="simulated"):
+            store.migrate()
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        columns = {row["name"] for row in
+                   store._conn.execute("PRAGMA table_info(index_ledger)")}
+        assert "content_protected" not in columns
+        assert "content_conflict_at" not in columns
+    finally:
+        store.close()
+
+    monkeypatch.undo()
+    store = Store(db_path)
+    try:
+        store.migrate()
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 10
+    finally:
+        store.close()

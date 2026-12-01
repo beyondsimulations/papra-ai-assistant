@@ -1451,11 +1451,6 @@ def test_dry_run_prints_per_field_verdicts_and_patches_nothing(store, fake_papra
     in this feature no later pass can undo. So the ledger row is asserted too: a rehearsal
     that quietly protected the field it was rehearsing would be the worst mutation this path
     can carry, and `patch_calls == 0` alone does not see it.
-
-    `date` cannot be covered by this fixture and does not need to be: the scripted index
-    carries no date, so its verdict is `skipped` and the protection branch is never reached.
-    Reaching a second `protected` verdict here would cost the `skipped` half of the
-    four-verdict assertion below.
     """
     from papra_suite.metadata_cli import run_metadata
 
@@ -1463,23 +1458,34 @@ def test_dry_run_prints_per_field_verdicts_and_patches_nothing(store, fake_papra
     quiet = "doc-quiet"
     seed_reference(store, document_id=quiet, kreuzakt_id=8)
     store.ledger_record_metadata(papra_org_id=ORG, papra_document_id=quiet,
-                                 name="Rechnung 4711", date="2025-10-01", notes=NOTE)
-    seed_papra_document(fake_papra, quiet, name="Rechnung 4711",
-                        document_date="2025-10-01", notes=NOTE)
-    fake_papra.document["notes"] = "Von Hand notiert"      # doc-1: a human's note
-    index = ScriptedIndex(kz_doc(document_date=None))      # and no date either side
+                                 name="Rechnung 4711")
+    seed_papra_document(fake_papra, quiet, name="Rechnung 4711")
+    renamed = "doc-renamed"
+    seed_reference(store, document_id=renamed, kreuzakt_id=9, name="original.pdf")
+    seed_papra_document(fake_papra, renamed, name="Von Hand umbenannt")
+    blank = "doc-blank"
+    seed_reference(store, document_id=blank, kreuzakt_id=10, name="blank.pdf")
+    seed_papra_document(fake_papra, blank, name="blank.pdf")
+
+    class PerDocIndex(ScriptedIndex):
+        async def get_document(self, document_id: int) -> KzDocument:
+            self.reads.append(document_id)
+            if document_id == 10:
+                return kz_doc(doc_id=document_id, title="", document_date=None)
+            return kz_doc(doc_id=document_id, title="Rechnung 4711", document_date=None)
 
     code = run_metadata(configuration(tmp_path), cli_args(dry_run=True), store=store,
-                        papra=fake_papra, kreuzakt=index)
+                        papra=fake_papra, kreuzakt=PerDocIndex())
 
     assert code == 0
     out = capsys.readouterr().out
     assert fake_papra.patch_calls == 0
-    row = store.ledger_get(ORG, DOC_ID)
-    assert row.written_name is None
-    flags = (row.name_protected, row.date_protected, row.notes_protected)
-    assert flags == (False, False, False), f"a dry run wrote a protection flag: {flags}"
-    assert DOC_ID in out and quiet in out
+    for doc_id in (DOC_ID, renamed):
+        row = store.ledger_get(ORG, doc_id)
+        assert row.written_name is None
+        flags = (row.name_protected, row.date_protected, row.notes_protected)
+        assert flags == (False, False, False), f"a dry run wrote a protection flag: {flags}"
+    assert DOC_ID in out and quiet in out and renamed in out and blank in out
     for verdict in ("written", "protected", "skipped", "unchanged"):
         assert verdict in out, f"{verdict} missing from:\n{out}"
 
@@ -1922,3 +1928,71 @@ def test_a_rebuild_between_scope_and_walk_refuses_instead_of_relabeling(
         "a rebuilt index was relabelled as the epoch the scope was chosen under"
     for document_id in (DOC_ID, "doc-2", "doc-3"):
         assert fake_papra.documents[(ORG, document_id)]["name"] == NAME
+
+
+# --------------------------------------------------------------------------------
+# Slice 14: launch metadata policy — initial titles only, no automatic date/notes
+# --------------------------------------------------------------------------------
+
+
+def test_launch_metadata_fields_is_name_only():
+    assert indexing.LAUNCH_METADATA_FIELDS == ("name",)
+
+
+async def test_run_index_job_writes_initial_title_protects_rename_and_never_writes_date_or_notes(
+        store, fake_papra, fake_kz):
+    """At launch, automatic indexing writes only initial `name`, never `documentDate` or `notes`."""
+    open_gate(store)
+    store.set_setting("legacy_workers", "false")
+    job = make_job(store=store)
+    fake_kz.document = kz_doc(title="Stromrechnung 2026", document_date="2026-01-15",
+                              description="Automatische Beschreibung")
+
+    first = await indexing.run_index_job(fake_kz, store, job, papra=fake_papra,
+                                         poll_s=0, wait_timeout_s=5)
+
+    assert first.metadata is not None
+    assert (first.metadata.name_action, first.metadata.date_action,
+            first.metadata.notes_action) == ("written", "skipped", "skipped")
+    assert fake_papra.last_patch == {"name": "Stromrechnung 2026"}
+    assert fake_papra.document["documentDate"] is None
+    assert fake_papra.document["notes"] is None
+    row = store.ledger_get(ORG, DOC_ID)
+    assert row.written_name == "Stromrechnung 2026"
+    assert row.written_date is None and row.written_notes is None
+    assert (row.name_protected, row.date_protected, row.notes_protected) == (False, False, False)
+
+    # Human renames the document in Papra -> subsequent indexing protects `name` permanently.
+    fake_papra.document["name"] = "Mein eigener Titel"
+    fake_kz.document = kz_doc(title="Anderer KI Titel", document_date="2026-01-15",
+                              description="Automatische Beschreibung")
+    second = await indexing.run_index_job(fake_kz, store, job, papra=fake_papra,
+                                          poll_s=0, wait_timeout_s=5)
+    assert (second.metadata.name_action, second.metadata.date_action,
+            second.metadata.notes_action) == ("protected", "skipped", "skipped")
+    assert fake_papra.document["name"] == "Mein eigener Titel"
+    assert store.ledger_get(ORG, DOC_ID).name_protected is True
+
+
+def test_metadata_cli_defaults_to_launch_fields_and_honors_explicit_date_and_notes(
+        store, fake_papra, tmp_path):
+    """Omitting `--field` delivers only `name`; explicit `--field date`/`notes` still work."""
+    from papra_suite.metadata_cli import run_metadata
+
+    open_gate(store)
+    assert run_metadata(configuration(tmp_path), cli_args(), store=store,
+                        papra=fake_papra, kreuzakt=ScriptedIndex()) == 0
+    assert fake_papra.last_patch == {"name": "Rechnung 4711"}
+    assert fake_papra.document["documentDate"] is None
+    assert fake_papra.document["notes"] is None
+
+    # Explicit `--field date` still works when requested deliberately.
+    assert run_metadata(configuration(tmp_path), cli_args(field="date"), store=store,
+                        papra=fake_papra, kreuzakt=ScriptedIndex()) == 0
+    assert fake_papra.last_patch == {"documentDate": "2025-10-01"}
+    assert fake_papra.document["notes"] is None
+
+    # Explicit `--field notes` still works when requested deliberately.
+    assert run_metadata(configuration(tmp_path), cli_args(field="notes"), store=store,
+                        papra=fake_papra, kreuzakt=ScriptedIndex()) == 0
+    assert fake_papra.last_patch == {"notes": NOTE}

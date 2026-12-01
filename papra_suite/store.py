@@ -441,6 +441,14 @@ def _migration_009_epoch_block(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE mailboxes ADD COLUMN epoch_verification_token TEXT")
 
 
+def _migration_010_content_conflicts(conn: sqlite3.Connection) -> None:
+    """010: track content protection and fingerprint conflicts on `index_ledger`."""
+    conn.execute("ALTER TABLE index_ledger ADD COLUMN content_protected INTEGER NOT NULL DEFAULT 0")
+    conn.execute("ALTER TABLE index_ledger ADD COLUMN content_conflict_at TEXT")
+    conn.execute("ALTER TABLE index_ledger ADD COLUMN content_conflict_held_sha TEXT")
+    conn.execute("ALTER TABLE index_ledger ADD COLUMN content_conflict_new_sha TEXT")
+
+
 MIGRATIONS = [
     _migration_001_initial,
     _migration_002_ingest_events,
@@ -451,6 +459,7 @@ MIGRATIONS = [
     _migration_007_operator_pause,
     _migration_008_activation_boundary,
     _migration_009_epoch_block,
+    _migration_010_content_conflicts,
 ]
 
 # The closed set of outcomes worth recording. A sixth value must be added here
@@ -635,6 +644,10 @@ class LedgerRef:
     # all, so a reference whose refusals are unknown has to read as "none", not as None.
     delivery_failures: int = 0
     last_delivery_error_at: str | None = None
+    content_protected: bool = False
+    content_conflict_at: str | None = None
+    content_conflict_held_sha: str | None = None
+    content_conflict_new_sha: str | None = None
 
 
 @dataclass
@@ -726,6 +739,10 @@ def _row_to_ledger_ref(row: sqlite3.Row) -> LedgerRef:
         cleanup_generation=row["cleanup_generation"],
         delivery_failures=row["delivery_failures"],
         last_delivery_error_at=row["last_delivery_error_at"],
+        content_protected=bool(row["content_protected"]),
+        content_conflict_at=row["content_conflict_at"],
+        content_conflict_held_sha=row["content_conflict_held_sha"],
+        content_conflict_new_sha=row["content_conflict_new_sha"],
     )
 
 
@@ -1897,7 +1914,7 @@ class Store:
 
     def ledger_upsert_reference(
         self, *, papra_org_id: str, papra_document_id: str, file_hash: str,
-        papra_original_name: str | None = None,
+        papra_original_name: str | None = None, protect_name: bool = False,
     ) -> None:
         """Record that this Papra document exists, without disturbing anything else.
 
@@ -1908,7 +1925,9 @@ class Store:
         wrong answer the sweep could never repair. Protection flags, the written
         values and the delivery columns are not mentioned in the UPDATE at all, so a
         re-ingest cannot clear them by construction — a human's decision is about
-        the document, not about which bytes were indexed.
+        the document, not about which bytes were indexed. `protect_name=True` sets
+        `name_protected = 1` atomically on initial INSERT only (for backfill
+        enrollment of existing archive documents before any job is enqueued).
 
         `papra_original_name` keeps the first value it was given: that column is the
         ownership baseline the metadata delivery compares Papra's current name
@@ -1918,7 +1937,7 @@ class Store:
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO index_ledger (papra_org_id, papra_document_id, file_hash,"
-                " papra_original_name) VALUES (?, ?, ?, ?)"
+                " papra_original_name, name_protected) VALUES (?, ?, ?, ?, ?)"
                 " ON CONFLICT(papra_org_id, papra_document_id) DO UPDATE SET"
                 " file_hash = excluded.file_hash,"
                 " papra_original_name = COALESCE(index_ledger.papra_original_name,"
@@ -1929,7 +1948,8 @@ class Store:
                 " delivered_generation = CASE"
                 " WHEN index_ledger.file_hash = excluded.file_hash"
                 " THEN index_ledger.delivered_generation END",
-                (papra_org_id, papra_document_id, file_hash, papra_original_name),
+                (papra_org_id, papra_document_id, file_hash, papra_original_name,
+                 1 if protect_name else 0),
             )
 
     def ledger_set_kreuzakt_id(
@@ -2535,6 +2555,8 @@ class Store:
     def ledger_record_delivery(
         self, *, papra_org_id: str, papra_document_id: str, delivered_at: str,
         delivered_sha: str, generation: int,
+        expected_kreuzakt_id: int | None = None,
+        clear_protection: bool = False,
     ) -> None:
         """Record what we last wrote into Papra, for the generation bound now.
 
@@ -2547,44 +2569,122 @@ class Store:
 
         This is an authorization write, not a receipt, because it stamps
         `delivered_generation` — the column that makes a binding resolve. So the
-        write is conditional on the row being bound to `generation`: stamping the
-        current generation onto a row still bound to a destroyed index would make
-        that stale integer resolvable again, and a late worker restamping a rebound
-        row would retire a live one. A refused write logs, because a tripwire
+        write is conditional on the row being bound to `generation` (and to
+        `expected_kreuzakt_id` when given): stamping the current generation onto a
+        row still bound to a destroyed index would make that stale integer resolvable
+        again, and a late worker restamping a rebound row would retire a live one or
+        clobber its protection state. A refused write logs, because a tripwire
         nobody can see is a tripwire that will be stepped on: the return contract
         is `None` either way, so the row's state and this line are the evidence.
 
-        A delivery that lands also retires the refused-write history, and only a delivery
-        that lands does. The counter answers "has Papra been taking our text for this
-        reference", and a write that arrived is the only answer that resets the question —
-        so the count means *consecutive* refusals rather than a tally of bad days. The
-        `EMPTY_EXTRACTION_SHA` record is the exception worth naming, because it goes through
-        this same statement: stamping "the index produced no text" is not evidence of
-        anything Papra did or did not accept, and letting it clear the history would let a
-        blank scan disarm the one ceiling on re-writing a document Papra has refused.
+        A delivery that lands also retires the refused-write history and any recorded
+        content conflict, and when `clear_protection=True` clears `content_protected = 0`
+        atomically under the same generation and binding fence. The `EMPTY_EXTRACTION_SHA`
+        sentinel does none of those: it preserves any prior real `delivered_sha`, refusal
+        history, conflict metadata, and `content_protected`.
         """
         text_delivered = delivered_sha != EMPTY_EXTRACTION_SHA
+        kz_clause = " AND kreuzakt_id = ?" if expected_kreuzakt_id is not None else ""
+        kz_params: tuple[object, ...] = (
+            (int(expected_kreuzakt_id),) if expected_kreuzakt_id is not None else ()
+        )
         with self._lock, self._conn:
-            cursor = self._conn.execute(
-                "UPDATE index_ledger SET delivered_at = ?, delivered_sha = ?,"
-                " delivered_generation = ?"
-                # Built as two statements rather than a `CASE` because the columns being
-                # written are the point of the difference, and a reader of the trace sees
-                # exactly which of the two happened.
-                + (", delivery_failures = 0, last_delivery_error_at = NULL"
-                   if text_delivered else "")
-                + " WHERE papra_org_id = ? AND papra_document_id = ?"
-                " AND kreuzakt_id IS NOT NULL AND delivered_generation = ?",
-                (delivered_at, delivered_sha, generation, papra_org_id, papra_document_id,
-                 generation),
-            )
+            if text_delivered:
+                cursor = self._conn.execute(
+                    "UPDATE index_ledger SET delivered_at = ?, delivered_sha = ?,"
+                    " delivered_generation = ?,"
+                    " delivery_failures = 0, last_delivery_error_at = NULL,"
+                    " content_conflict_at = NULL, content_conflict_held_sha = NULL,"
+                    " content_conflict_new_sha = NULL"
+                    + (", content_protected = 0" if clear_protection else "")
+                    + " WHERE papra_org_id = ? AND papra_document_id = ?"
+                    " AND kreuzakt_id IS NOT NULL AND delivered_generation = ?"
+                    + kz_clause,
+                    (delivered_at, delivered_sha, generation, papra_org_id, papra_document_id,
+                     generation, *kz_params),
+                )
+            else:
+                cursor = self._conn.execute(
+                    "UPDATE index_ledger SET"
+                    " delivered_at = CASE"
+                    " WHEN delivered_sha IS NULL OR delivered_sha = ? THEN ?"
+                    " ELSE delivered_at END,"
+                    " delivered_sha = CASE"
+                    " WHEN delivered_sha IS NULL OR delivered_sha = ? THEN ?"
+                    " ELSE delivered_sha END,"
+                    " delivered_generation = ?"
+                    " WHERE papra_org_id = ? AND papra_document_id = ?"
+                    " AND kreuzakt_id IS NOT NULL AND delivered_generation = ?"
+                    + kz_clause,
+                    (EMPTY_EXTRACTION_SHA, delivered_at,
+                     EMPTY_EXTRACTION_SHA, delivered_sha,
+                     generation, papra_org_id, papra_document_id, generation, *kz_params),
+                )
             refused = cursor.rowcount == 0
         if refused:
             logger.warning(
-                "delivery refused papra=%s/%s: no reference is bound to generation %s,"
+                "delivery refused papra=%s/%s: no reference is bound to generation %s%s,"
                 " so %s was not recorded",
-                papra_org_id, papra_document_id, generation, delivered_sha,
+                papra_org_id, papra_document_id, generation,
+                (f" kreuzakt={expected_kreuzakt_id}" if expected_kreuzakt_id is not None else ""),
+                delivered_sha,
             )
+
+    def ledger_record_content_conflict(
+        self, papra_org_id: str, papra_document_id: str, *,
+        held_sha: str, new_sha: str,
+    ) -> None:
+        """Record that Papra's content diverged from our last delivered fingerprint."""
+        now = _now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE index_ledger SET content_conflict_at = ?,"
+                " content_conflict_held_sha = ?, content_conflict_new_sha = ?"
+                " WHERE papra_org_id = ? AND papra_document_id = ?"
+                " AND content_protected = 0",
+                (now, held_sha, new_sha, papra_org_id, papra_document_id),
+            )
+
+    def ledger_list_content_conflicts(self, limit: int = 100) -> list[LedgerRef]:
+        """Live references with an unresolved content conflict, in deterministic order."""
+        bounded = max(1, min(int(limit), 1000))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM index_ledger"
+                " WHERE deleted_at IS NULL AND content_protected = 0"
+                " AND content_conflict_at IS NOT NULL"
+                " ORDER BY papra_org_id, papra_document_id LIMIT ?",
+                (bounded,),
+            ).fetchall()
+        return [_row_to_ledger_ref(row) for row in rows]
+
+    def ledger_resolve_content_keep_papra(
+        self, papra_org_id: str, papra_document_id: str,
+    ) -> bool:
+        """Protect Papra's content permanently and clear any recorded content conflict."""
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "UPDATE index_ledger SET content_protected = 1,"
+                " content_conflict_at = NULL, content_conflict_held_sha = NULL,"
+                " content_conflict_new_sha = NULL"
+                " WHERE papra_org_id = ? AND papra_document_id = ?",
+                (papra_org_id, papra_document_id),
+            )
+        return cursor.rowcount > 0
+
+    def ledger_resolve_content_replace(
+        self, papra_org_id: str, papra_document_id: str,
+    ) -> bool:
+        """Clear content protection and any recorded content conflict."""
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "UPDATE index_ledger SET content_protected = 0,"
+                " content_conflict_at = NULL, content_conflict_held_sha = NULL,"
+                " content_conflict_new_sha = NULL"
+                " WHERE papra_org_id = ? AND papra_document_id = ?",
+                (papra_org_id, papra_document_id),
+            )
+        return cursor.rowcount > 0
 
     def ledger_record_metadata(
         self, *, papra_org_id: str, papra_document_id: str, name: str | None = None,

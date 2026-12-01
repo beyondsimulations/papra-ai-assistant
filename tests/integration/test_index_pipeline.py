@@ -473,14 +473,11 @@ async def test_an_empty_extraction_leaves_a_real_papra_record_alone(delivered, s
         assert document["content"] == held, blank_text  # byte for byte what it held
 
 
-async def test_a_late_papra_write_converges_back_on_the_next_pass(delivered, stack):
-    """The one failure the pass exists for, against a Papra that really did overwrite us.
+async def test_a_late_papra_write_records_conflict_and_explicit_replace_converges(
+        delivered, stack):
+    """Slice 13: a non-empty Papra change after delivery is a conflict until explicitly resolved."""
+    from papra_suite.indexing import resolve_content_conflict
 
-    Papra's OCR worker writes this column on upload and on `organizations:update`, so
-    "we delivered it" and "Papra still holds it" are different facts and only one of them
-    is observable from the ledger. The simulated late write is a PATCH of our own: what it
-    has to prove is that a column we did not write is detected and re-converged.
-    """
     sentinel = "Papra wrote this after our delivery"
     await stack.papra.update_document(stack.org_id, delivered["document_id"],
                                       content=sentinel)
@@ -488,7 +485,17 @@ async def test_a_late_papra_write_converges_back_on_the_next_pass(delivered, sta
 
     result = await verify_once(stack.store, stack.papra, stack.kreuzakt)
 
-    assert (result.scanned, result.diverged, result.repaired) == (1, 1, 1)
+    assert (result.scanned, result.diverged, result.repaired, result.conflicts) == (1, 1, 0, 1)
+    document = await stack.papra.get_document(stack.org_id, delivered["document_id"])
+    assert document["content"] == sentinel
+    assert stack.papra.patches == []
+
+    replaced = await resolve_content_conflict(
+        stack.papra, stack.kreuzakt, stack.store,
+        papra_org_id=stack.org_id, papra_document_id=delivered["document_id"],
+        action="replace",
+    )
+    assert replaced == "replaced"
     document = await stack.papra.get_document(stack.org_id, delivered["document_id"])
     assert document["content"] == delivered["kz_content"]
     repaired = list(stack.papra.patches)
@@ -504,22 +511,20 @@ async def test_a_document_that_flip_flops_twice_is_left_alone_with_one_error(del
                                                                             stack, caplog):
     """Two losses and the pass stops fighting, at ERROR, naming no culprit.
 
-    Spec §8's integration edge. The flip-flop is driven by writing Papra's column from
-    here, which is the only way to make a second Papra writer on demand; the property under
-    test is our restraint, not Papra's behaviour.
+    Spec §8's integration edge. Clearing Papra's content column drives two non-conflict repairs
+    before the 24h ceiling suppresses the third attempt.
     """
     import logging
 
     caplog.set_level(logging.INFO, logger="papra_suite.indexing")
-    sentinel = "Papra wrote this after our delivery"
     for _ in range(3):
         await stack.papra.update_document(stack.org_id, delivered["document_id"],
-                                          content=sentinel)
+                                          content="")
         result = await verify_once(stack.store, stack.papra, stack.kreuzakt)
 
     assert (result.diverged, result.repaired, result.suppressed) == (1, 0, 1)
     document = await stack.papra.get_document(stack.org_id, delivered["document_id"])
-    assert document["content"] == sentinel        # left alone, not overwritten again
+    assert document["content"] == ""              # left alone, not overwritten again
     errors = [record.getMessage() for record in caplog.records
               if record.levelno >= logging.ERROR]
     assert any("diverged more than twice in 24h" in message for message in errors), errors

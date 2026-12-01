@@ -393,6 +393,8 @@ DELIVERED = "delivered"
 SKIPPED_EMPTY = "skipped-empty"
 SKIPPED_CURRENT = "skipped-current"
 SKIPPED_SHRINK = "shrink-refused"
+SKIPPED_CONFLICT = "skipped-conflict"
+SKIPPED_PROTECTED = "skipped-protected"
 
 # The shrink gate's three modes. Names are config values, so they are part of the operator-facing
 # interface and are matched exactly (see `_choice_env`): a typo must not read as the safe mode.
@@ -474,7 +476,8 @@ def _record_extraction_empty(store: Store, ref: LedgerRef, kz_doc: KzDocument,
                                  papra_document_id=ref.papra_document_id,
                                  delivered_at=kz_doc.updated_at or "",
                                  delivered_sha=EMPTY_EXTRACTION_SHA,
-                                 generation=generation)
+                                 generation=generation,
+                                 expected_kreuzakt_id=kz_doc.id)
 
 
 def shrink_policy(store: Store) -> str:
@@ -546,8 +549,8 @@ def _shrink_refusal_reason(store: Store, *, held: str, new: str, same_bytes: boo
 
 
 async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocument, *,
-                          generation: int) -> str:
-    """Write Kreuzakt's text into Papra, unless doing so would lose text.
+                          generation: int, force_conflict: bool = False) -> str:
+    """Write Kreuzakt's text into Papra, unless doing so would lose text or overwrite an edit.
 
     The flag is checked here as well as in the scheduler: convergence, an inbound trigger
     and the CLI all reach this function, and a gate that lives only in the loop can be
@@ -559,10 +562,12 @@ async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocumen
     optimising this function later — and the thing it prevents is the one unrecoverable
     act available here: overwriting a year of a document's text with a blank page.
 
-    `delivered_sha` records what we sent, not what Papra holds: Papra's OCR worker can and
-    does overwrite us afterwards, which is what `verify_once` is for. The write and the
-    record are deliberately in that order — a refusal from Papra must leave the ledger
-    claiming nothing.
+    `delivered_sha` records what we sent, not what Papra holds: once a delivery has been
+    recorded, a subsequent non-empty Papra text whose hash differs from `delivered_sha` is
+    treated as a content conflict rather than silently overwritten. Because Papra offers no
+    compare-and-swap on `content`, a concurrent edit between our read and write cannot be
+    prevented atomically. The write and the record are deliberately ordered — a refusal
+    from Papra must leave the ledger claiming nothing.
 
     A document Papra says it has deleted is refused here as well as upstream, and
     permanently: this is the shared write boundary, so the caller that reaches it with a
@@ -606,77 +611,98 @@ async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocumen
             f"papra did not answer with a text column for {ref.papra_document_id}: content is "
             f"{type(current['content']).__name__}, not text")
     papra_content = current["content"]
-    if sha == sha_of(papra_content):
-        if ref.delivered_sha != sha:
+
+    def _live_binding_or_raise(when: str) -> LedgerRef:
+        live_generation = store.get_generation()
+        if live_generation != generation:
+            raise GenerationSuperseded(
+                f"index generation {generation} was superseded by {live_generation} "
+                f"{when}: not writing or recording text read from a destroyed index "
+                f"for papra://{ref.papra_org_id}/{ref.papra_document_id}")
+        current_ref = store.ledger_get(ref.papra_org_id, ref.papra_document_id)
+        if current_ref is None or current_ref.kreuzakt_id != kz_doc.id:
+            raise KreuzaktIdSuperseded(
+                f"papra://{ref.papra_org_id}/{ref.papra_document_id} is no longer bound to "
+                f"index document {kz_doc.id} {when}: not writing or recording stale content")
+        return current_ref
+
+    live_ref = _live_binding_or_raise("before the write")
+    held_sha = sha_of(papra_content)
+    if sha == held_sha:
+        needs_receipt = (
+            live_ref.delivered_sha != sha
+            or live_ref.content_conflict_at is not None
+        )
+        needs_clear = force_conflict and live_ref.content_protected
+        if needs_receipt or needs_clear:
             # Someone else — Papra's own pass, an earlier run of this very function — put
             # our text there. The column is converged and only the ledger's memory is
-            # behind, so record it without a PATCH: rewriting the archive on the strength
-            # of a null column is how a flag flip rewrites five hundred documents.
+            # behind (or a stale conflict/protection needs clearing), so record it without
+            # a PATCH: rewriting the archive on the strength of a null column is how a flag
+            # flip rewrites five hundred documents.
             #
-            # The epoch is re-read because this write cannot be fenced into correctness by
-            # the store. `ledger_record_delivery` matches the row against the generation it
-            # is handed, and a rebuild changes which generations resolve without rewriting
-            # the row — so the row still agrees with an epoch that no longer exists and the
-            # WHERE admits the stamp. Measured before this re-read, with a rebuild landing in
-            # the Papra read above: outcome `skipped-current`, `delivered_sha` set to the
-            # destroyed index's text, `delivered_at` to that index's own `updated_at`, and
-            # `delivery_failures` 4 -> 0 in the same statement, because a delivery that
-            # arrives clears the refusal history. A comparison against bytes this document
-            # may not hold therefore spent the ceiling that stops us re-writing a record
-            # Papra has refused four times.
-            live_generation = store.get_generation()
-            if live_generation != generation:
-                raise GenerationSuperseded(
-                    f"index generation {generation} was superseded by {live_generation} "
-                    f"before the receipt was recorded: not stamping text read from a "
-                    f"destroyed index onto papra://{ref.papra_org_id}/{ref.papra_document_id}")
-            store.ledger_record_delivery(papra_org_id=ref.papra_org_id,
-                                         papra_document_id=ref.papra_document_id,
-                                         delivered_at=kz_doc.updated_at or "",
-                                         delivered_sha=sha, generation=generation)
+            # The epoch and binding are re-checked above because `ledger_record_delivery`
+            # compares against the generation it is handed, and a rebuild changes which
+            # generations resolve without rewriting the row.
+            _live_binding_or_raise("before the receipt was recorded")
+            store.ledger_record_delivery(
+                papra_org_id=ref.papra_org_id,
+                papra_document_id=ref.papra_document_id,
+                delivered_at=kz_doc.updated_at or "",
+                delivered_sha=sha, generation=generation,
+                expected_kreuzakt_id=kz_doc.id,
+                clear_protection=force_conflict,
+            )
         return SKIPPED_CURRENT
 
-    # The epoch is read again here, immediately before the PATCH. The equality branch above
-    # re-reads it before its own receipt, so neither branch of this function stamps under an
-    # epoch that a rebuild has retired. Everything
-    # above — the caller's Kreuzakt lookup, the Papra read two lines up — happened at an earlier
-    # instant, and Kreuzakt document ids are small integers recycled by each rebuild, so a rebuild
-    # that landed mid-call means `kz_doc` is text from an index that no longer exists and may now
-    # name other bytes. The receipt write below is fenced by generation and would be refused; that
-    # ordering is the dangerous one, because Papra would hold our text under Papra's own extraction
-    # flag with no ledger row saying we put it there — indistinguishable from a second writer.
-    #
-    # What this is not, either: exclusion. Nothing awaits between these two lines, so no other
-    # coroutine of THIS process can slip in, but a rebuild is another process writing a WAL
-    # database (`Store` opens with `check_same_thread=False` and `journal_mode=WAL`), and no
-    # ordering of local reads is atomic with another process's commit. `update_content` below then
-    # awaits, and `PapraClient._request` retries 429/5xx after backoff, so the epoch can still move
-    # after this check — and the PATCH's own outcome is something no local read can see. The window
-    # narrows to one write's latency; what makes the remainder survivable is that a transcription is
-    # reproducible, so the side that stops is never the side that loses text.
-    live_generation = store.get_generation()
-    if live_generation != generation:
-        raise GenerationSuperseded(
-            f"index generation {generation} was superseded by {live_generation} before the write: "
-            f"not writing text read from a destroyed index into papra://{ref.papra_org_id}/"
-            f"{ref.papra_document_id}")
+    if live_ref.content_protected and not force_conflict:
+        return SKIPPED_PROTECTED
 
-    # The shrink gate, last thing before the write. Its position is the rule: it compares against
-    # the text read a moment ago from the same document it is about to replace, and Papra keeps no
-    # previous version of that column, so a write of materially shorter text is not a change that
-    # can be reviewed afterwards — it is the old text gone. A degraded extraction looks exactly like
-    # a successful delivery from here (200 from Papra, receipt written, document still "indexed"),
-    # which is why this is a refusal by default rather than a log line.
-    refusal = _shrink_refusal_reason(store, held=papra_content, new=kz_doc.content,
-                                     same_bytes=_same_bytes(current, ref))
-    if refusal is not None:
-        store.record_shrink_refusal(papra_org_id=ref.papra_org_id,
-                                    papra_document_id=ref.papra_document_id,
-                                    held_chars=len(papra_content), new_chars=len(kz_doc.content),
-                                    policy=shrink_policy(store))
-        logger.warning("not writing papra=%s/%s kreuzakt=%s: %s", ref.papra_org_id,
-                       ref.papra_document_id, kz_doc.id, refusal)
-        return SKIPPED_SHRINK
+    if (
+        live_ref.delivered_sha
+        and live_ref.delivered_sha != EMPTY_EXTRACTION_SHA
+        and papra_content.strip()
+        and held_sha != live_ref.delivered_sha
+        and not force_conflict
+    ):
+        _live_binding_or_raise("before recording a conflict")
+        store.ledger_record_content_conflict(
+            papra_org_id=ref.papra_org_id,
+            papra_document_id=ref.papra_document_id,
+            held_sha=held_sha,
+            new_sha=sha,
+        )
+        logger.warning(
+            "content conflict on papra=%s/%s kreuzakt=%s: Papra content changed since last "
+            "delivery (delivered_sha=%s, held_sha=%s, new_sha=%s); leaving Papra untouched "
+            "until resolved (Papra has no compare-and-swap, so concurrent edits between read "
+            "and write cannot be prevented atomically)",
+            ref.papra_org_id, ref.papra_document_id, kz_doc.id,
+            live_ref.delivered_sha[:12], held_sha[:12], sha[:12],
+        )
+        return SKIPPED_CONFLICT
+
+    # The epoch and binding are re-read again here, immediately before the PATCH. Everything
+    # above — the caller's Kreuzakt lookup, the Papra read — happened at an earlier instant,
+    # and Kreuzakt document ids are small integers recycled by each rebuild (or rebound within
+    # the same generation), so a rebuild or rebind landing mid-call means `kz_doc` is text from
+    # a document this row no longer names.
+    live_ref = _live_binding_or_raise("before the write")
+
+    # The shrink gate, last thing before the write. Explicit operator replacement overrides
+    # shrink refusal because the operator already chose Kreuzakt's text.
+    if not force_conflict:
+        refusal = _shrink_refusal_reason(store, held=papra_content, new=kz_doc.content,
+                                         same_bytes=_same_bytes(current, live_ref))
+        if refusal is not None:
+            store.record_shrink_refusal(
+                papra_org_id=ref.papra_org_id, papra_document_id=ref.papra_document_id,
+                held_chars=len(papra_content), new_chars=len(kz_doc.content),
+                policy=shrink_policy(store),
+            )
+            logger.warning("not writing papra=%s/%s kreuzakt=%s: %s", ref.papra_org_id,
+                           ref.papra_document_id, kz_doc.id, refusal)
+            return SKIPPED_SHRINK
 
     try:
         await papra.update_content(ref.papra_org_id, ref.papra_document_id, kz_doc.content)
@@ -704,13 +730,49 @@ async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocumen
             reason=str(error))
         logger.error("content delivery to papra=%s failed: %s", ref.papra_document_id, error)
         raise
-    store.ledger_record_delivery(papra_org_id=ref.papra_org_id,
-                                 papra_document_id=ref.papra_document_id,
-                                 delivered_at=kz_doc.updated_at or "",
-                                 delivered_sha=sha, generation=generation)
+    live_generation = store.get_generation()
+    if live_generation != generation:
+        raise GenerationSuperseded(
+            f"index generation {generation} was superseded by {live_generation} during the "
+            f"write: not recording receipt or clearing protection for "
+            f"papra://{ref.papra_org_id}/{ref.papra_document_id}")
+    store.ledger_record_delivery(
+        papra_org_id=ref.papra_org_id,
+        papra_document_id=ref.papra_document_id,
+        delivered_at=kz_doc.updated_at or "",
+        delivered_sha=sha, generation=generation,
+        expected_kreuzakt_id=kz_doc.id,
+        clear_protection=force_conflict,
+    )
     logger.info("content delivered papra=%s kreuzakt=%s chars=%d",
                 ref.papra_document_id, kz_doc.id, len(kz_doc.content))
     return DELIVERED
+
+
+async def resolve_content_conflict(
+    papra, kz, store: Store, *, papra_org_id: str, papra_document_id: str, action: str,
+) -> str:
+    """Resolve a recorded content conflict explicitly (`keep_papra` or `replace`)."""
+    if action not in ("keep_papra", "replace"):
+        raise ValueError(f"action must be 'keep_papra' or 'replace', got {action!r}")
+    if action == "keep_papra":
+        if not store.ledger_resolve_content_keep_papra(papra_org_id, papra_document_id):
+            raise KeyError(f"no ledger reference for {papra_org_id}/{papra_document_id}")
+        return "kept-papra"
+    ref = store.ledger_get(papra_org_id, papra_document_id)
+    if ref is None:
+        raise KeyError(f"no ledger reference for {papra_org_id}/{papra_document_id}")
+    generation = store.get_generation()
+    if ref.kreuzakt_id is None or ref.delivered_generation != generation:
+        raise IndexFailed(
+            f"papra://{papra_org_id}/{papra_document_id} is unbound or stale for generation "
+            f"{generation}; re-index before replacing content"
+        )
+    kz_doc = await kz.get_document(ref.kreuzakt_id)
+    outcome = await deliver_content(
+        papra, store, ref, kz_doc, generation=generation, force_conflict=True,
+    )
+    return "replaced" if outcome == DELIVERED else outcome
 
 
 # --- metadata delivery -------------------------------------------------------------
@@ -720,6 +782,9 @@ async def deliver_content(papra, store: Store, ref: LedgerRef, kz_doc: KzDocumen
 #: writable column would otherwise have to be added in two places, and the second one is a
 #: `ValueError` from `ledger_protect` far away from the cause.
 METADATA_FIELDS = PROTECTION_FIELDS
+#: Fields delivered automatically at launch: initial titles only; date and notes/description
+#: automation is disabled by default and requires explicit opt-in via `--field`.
+LAUNCH_METADATA_FIELDS = ("name",)
 
 #: What one field's verdict was. Four, because three different nothings have to be told
 #: apart by whoever reads the CLI's output: `protected` is "a human owns this now",
@@ -1170,6 +1235,8 @@ class VerifyResult:
     empty: int = 0
     lookup_errors: int = 0
     blocked: int = 0
+    conflicts: int = 0
+    protected: int = 0
 
 
 async def verify_once(store: Store, papra, kz) -> VerifyResult:
@@ -1226,7 +1293,7 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
 
     generation = store.get_generation()
     counts = {"scanned": 0, "diverged": 0, "repaired": 0, "suppressed": 0, "empty": 0,
-              "lookup_errors": 0, "blocked": 0}
+              "lookup_errors": 0, "blocked": 0, "conflicts": 0, "protected": 0}
     after: tuple[str, str] | None = None
     while True:
         refs = store.ledger_delivered_refs(generation=generation, after=after,
@@ -1254,6 +1321,9 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
                     generation, live_generation, len(refs) - position)
                 return VerifyResult(**counts)
             counts["scanned"] += 1
+            if ref.content_protected:
+                counts["protected"] += 1
+                continue
             try:
                 papra_document = await papra.get_document(ref.papra_org_id,
                                                           ref.papra_document_id)
@@ -1287,11 +1357,14 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
             papra_content = papra_document.get("content") or ""
             kz_sha = sha_of(kz_doc.content)
             if kz_sha == sha_of(papra_content):
-                if ref.delivered_sha != kz_sha:
-                    store.ledger_record_delivery(
-                        papra_org_id=ref.papra_org_id, papra_document_id=ref.papra_document_id,
-                        delivered_at=kz_doc.updated_at or "",
-                        delivered_sha=kz_sha, generation=generation)
+                if ref.delivered_sha != kz_sha or ref.content_conflict_at is not None:
+                    if store.get_generation() == generation:
+                        store.ledger_record_delivery(
+                            papra_org_id=ref.papra_org_id,
+                            papra_document_id=ref.papra_document_id,
+                            delivered_at=kz_doc.updated_at or "",
+                            delivered_sha=kz_sha, generation=generation,
+                            expected_kreuzakt_id=kz_doc.id)
                 continue
 
             counts["diverged"] += 1
@@ -1331,7 +1404,7 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
             try:
                 outcome = await deliver_content(papra, store, ref, kz_doc,
                                                 generation=generation)
-            except GenerationSuperseded as error:
+            except (GenerationSuperseded, KreuzaktIdSuperseded) as error:
                 # A rebuild landed between this pass's read of the index and the write. Nothing
                 # was written and nothing diverged, so no repair unit is spent and the walk moves
                 # on: the next pass reads the generation that is current now. Named separately
@@ -1390,6 +1463,10 @@ async def verify_once(store: Store, papra, kz) -> VerifyResult:
                 # reference: nothing was written, and a shorter extraction is not the document's
                 # fault. `deliver_content` has already logged the document and both lengths.
                 pass
+            elif outcome == SKIPPED_CONFLICT:
+                counts["conflicts"] += 1
+            elif outcome == SKIPPED_PROTECTED:
+                counts["protected"] += 1
         after = (refs[-1].papra_org_id, refs[-1].papra_document_id)
         if len(refs) < VERIFY_PAGE_SIZE:
             break
@@ -1438,7 +1515,10 @@ async def _outcome(papra, store: Store, job: Job, ref: LedgerRef, kreuzakt_id: i
         # complaint this flag used to deserve. A shut gate is not an incident for a worker,
         # so the setting is tested rather than the exception caught: `metadata=None` means
         # "not this job's business", which is exactly what a shut gate means here.
-        metadata = await deliver_metadata(papra, store, ref, kz_doc, generation=generation)
+        metadata = await deliver_metadata(
+            papra, store, ref, kz_doc, generation=generation,
+            fields=LAUNCH_METADATA_FIELDS,
+        )
     return IndexOutcome(kreuzakt_id=kreuzakt_id, content_len=len(kz_doc.content),
                         empty_content=empty, delivered=delivered, metadata=metadata)
 

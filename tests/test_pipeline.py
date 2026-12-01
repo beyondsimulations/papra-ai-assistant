@@ -527,3 +527,24 @@ async def test_serve_passes_configured_document_bound_to_index_handler(
     stop.set()
     await serve(config, stop=stop, store=store, papra=FakePapra(), kreuzakt=FakeKreuzakt())
     assert limits == [8]
+
+
+async def test_verification_loop_logs_conflicts_and_protected_counts(store, monkeypatch, caplog):
+    """`_verification_loop` summary line includes conflicts and protected counts."""
+    import logging
+
+    from papra_suite.indexing import VerifyResult
+
+    stop = asyncio.Event()
+
+    async def fake_verify(store_arg, papra, kz):
+        stop.set()
+        return VerifyResult(scanned=5, diverged=1, conflicts=1, protected=2)
+
+    monkeypatch.setattr(pipeline, "verify_once", fake_verify)
+    caplog.set_level(logging.INFO, logger="papra_suite.pipeline")
+
+    await pipeline._verification_loop(store, papra=None, kz=None, interval_s=0, stop=stop)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("1 conflicts" in msg and "2 protected" in msg for msg in messages), messages

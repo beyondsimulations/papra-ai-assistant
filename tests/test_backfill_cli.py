@@ -1163,3 +1163,156 @@ async def test_real_bounded_backfill_preserves_oversize_policy(store, declared, 
         assert evidence.documents[0].document_id == "doc-huge"
         assert evidence.documents[0].size == (9 if headers else 5)
     assert streams and all(s.closed for s in streams)
+
+
+# --- Slice 14: preserve existing archive titles on backfill enrollment --------------
+
+
+async def test_backfill_enrolment_protects_existing_archive_titles_from_overwrite(store):
+    """Existing archive documents enrolled by backfill keep their titles permanently protected."""
+    from papra_suite.indexing import deliver_metadata
+    from papra_suite.kreuzakt_client import KzDocument
+    from tests.test_metadata_delivery import MetadataPapra
+
+    papra = FakeListing()
+    papra.add("doc-existing", name="Steuererklaerung 2024.pdf")
+    result = await backfill_corpus(store, papra, orgs=[ORG])
+
+    assert result.enrolled == 1
+    ref = store.ledger_get(ORG, "doc-existing")
+    assert ref is not None
+    assert ref.papra_original_name == "Steuererklaerung 2024.pdf"
+    assert ref.name_protected is True
+
+    # Binding and running deliver_metadata must NOT overwrite the existing archive title.
+    store.set_setting("index_metadata_delivery", "true")
+    store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id="doc-existing",
+                                 kreuzakt_id=42, generation=store.get_generation())
+    meta_papra = MetadataPapra()
+    meta_papra.documents[(ORG, "doc-existing")] = {
+        "id": "doc-existing", "organizationId": ORG,
+        "name": "Steuererklaerung 2024.pdf", "mimeType": PDF, "content": "",
+        "documentDate": None, "notes": None, "originalSha256Hash": HASH,
+        "isDeleted": False, "deletedAt": None,
+    }
+    kz_doc = KzDocument(id=42, title="KI Vorschlagstitel", description="Notiz",
+                        content="Text", document_date="2024-05-01",
+                        original_filename="papra-doc-existing-cdcdcdcd.pdf",
+                        updated_at="2026-12-01 10:00:00")
+    verdict = await deliver_metadata(
+        meta_papra, store, store.ledger_get(ORG, "doc-existing"), kz_doc,
+        generation=store.get_generation(), fields=("name",),
+    )
+    assert verdict.name_action == "protected"
+    assert meta_papra.patch_calls == 0
+    assert meta_papra.documents[(ORG, "doc-existing")]["name"] == "Steuererklaerung 2024.pdf"
+
+    # Explicit force=True still allows deliberate operator override.
+    forced = await deliver_metadata(
+        meta_papra, store, store.ledger_get(ORG, "doc-existing"), kz_doc,
+        generation=store.get_generation(), fields=("name",), force=True,
+    )
+    assert forced.name_action == "written"
+    assert meta_papra.documents[(ORG, "doc-existing")]["name"] == "KI Vorschlagstitel"
+
+
+async def test_backfill_does_not_protect_blank_name_and_dry_run_protects_nothing(store):
+    """Documents with an empty name in Papra are not protected; dry-run writes nothing."""
+    papra = FakeListing()
+    papra.records[(ORG, "doc-empty-name")] = {
+        "id": "doc-empty-name", "organizationId": ORG, "name": "   ",
+        "mimeType": PDF, "originalSha256Hash": HASH, "isDeleted": False, "deletedAt": None,
+    }
+    papra.add("doc-named", name="Bestandsdokument.pdf")
+
+    await backfill_corpus(store, papra, orgs=[ORG], dry_run=True)
+    assert store.ledger_get(ORG, "doc-named") is None
+
+    await backfill_corpus(store, papra, orgs=[ORG])
+    assert store.ledger_get(ORG, "doc-empty-name").name_protected is False
+    assert store.ledger_get(ORG, "doc-named").name_protected is True
+
+
+async def test_new_intake_via_enqueue_or_sweep_does_not_protect_initial_title(store):
+    """Newly ingested documents via mail/sweep stay unprotected so they get an initial title."""
+    from papra_suite.pipeline import enqueue_index_job, sweep_once
+
+    enqueue_index_job(store, papra_org_id=ORG, document_id="doc-mailed",
+                      file_hash=HASH, name="scan001.pdf", mime=PDF, ingested_via="mail")
+    assert store.ledger_get(ORG, "doc-mailed").name_protected is False
+
+    papra = FakeListing()
+    papra.add("doc-swept", name="upload001.pdf")
+    await sweep_once(store, papra)
+    assert store.ledger_get(ORG, "doc-swept").name_protected is False
+
+
+async def test_backfill_sets_name_protected_before_index_job_is_enqueued(store):
+    """No race window: at the moment enqueue_job runs, the ledger row is already name_protected."""
+    papra = FakeListing()
+    papra.add("doc-existing", name="Bestandsakte 2024.pdf")
+    observed = []
+    real_enqueue = store.enqueue_job
+
+    def spy_enqueue(**kwargs):
+        ref = store.ledger_get(ORG, kwargs["document_id"])
+        observed.append((kwargs["kind"], kwargs["document_id"],
+                         ref is not None and ref.name_protected))
+        return real_enqueue(**kwargs)
+
+    store.enqueue_job = spy_enqueue
+    await backfill_corpus(store, papra, orgs=[ORG])
+
+    assert observed
+    assert all(protected for _kind, _doc, protected in observed), observed
+
+
+async def test_backfill_blank_or_none_name_leaves_papra_original_name_none_so_initial_title_writes(
+        store):
+    """Blank/None names in Papra must store papra_original_name=None, not document_id."""
+    from papra_suite.indexing import deliver_metadata
+    from papra_suite.kreuzakt_client import KzDocument
+    from tests.test_metadata_delivery import MetadataPapra
+
+    papra = FakeListing()
+    papra.records[(ORG, "doc-empty")] = {
+        "id": "doc-empty", "organizationId": ORG, "name": "",
+        "mimeType": PDF, "originalSha256Hash": HASH, "isDeleted": False, "deletedAt": None,
+    }
+    papra.records[(ORG, "doc-none")] = {
+        "id": "doc-none", "organizationId": ORG, "name": None,
+        "mimeType": PDF, "originalSha256Hash": HASH, "isDeleted": False, "deletedAt": None,
+    }
+    papra.records[(ORG, "doc-spaces")] = {
+        "id": "doc-spaces", "organizationId": ORG, "name": "   ",
+        "mimeType": PDF, "originalSha256Hash": HASH, "isDeleted": False, "deletedAt": None,
+    }
+
+    await backfill_corpus(store, papra, orgs=[ORG])
+
+    store.set_setting("index_metadata_delivery", "true")
+    meta_papra = MetadataPapra()
+    for index, (doc_id, papra_name) in enumerate(
+        (("doc-empty", ""), ("doc-none", None), ("doc-spaces", "   ")), start=10,
+    ):
+        ref = store.ledger_get(ORG, doc_id)
+        assert ref is not None
+        assert ref.papra_original_name is None
+        assert ref.name_protected is False
+        store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=doc_id,
+                                     kreuzakt_id=index, generation=store.get_generation())
+        meta_papra.documents[(ORG, doc_id)] = {
+            "id": doc_id, "organizationId": ORG, "name": papra_name,
+            "mimeType": PDF, "content": "", "documentDate": None, "notes": None,
+            "originalSha256Hash": HASH, "isDeleted": False, "deletedAt": None,
+        }
+        kz_doc = KzDocument(id=index, title=f"Initialer Titel {doc_id}", description="",
+                            content="Text", document_date=None,
+                            original_filename=f"papra-{doc_id}-cdcdcdcd.pdf",
+                            updated_at="2026-12-01 10:00:00")
+        verdict = await deliver_metadata(
+            meta_papra, store, store.ledger_get(ORG, doc_id), kz_doc,
+            generation=store.get_generation(), fields=("name",),
+        )
+        assert verdict.name_action == "written", doc_id
+        assert meta_papra.documents[(ORG, doc_id)]["name"] == f"Initialer Titel {doc_id}"

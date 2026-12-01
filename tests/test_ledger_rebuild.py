@@ -1340,3 +1340,52 @@ async def test_real_bounded_reconcile_preserves_oversize_policy(store, declared,
             assert evidence.documents[0].size == (9 if headers else 5)
             assert store.ledger_get(ORG, "doc-b-later") is not None
     assert streams and all(s.closed for s in streams)
+
+
+async def test_reconcile_preserves_none_papra_original_name_for_blank_named_docs(store):
+    """Blank-named docs must keep papra_original_name=None after reconcile so titles still write."""
+    from papra_suite.indexing import deliver_metadata
+    from papra_suite.kreuzakt_client import KzDocument
+    from tests.test_metadata_delivery import MetadataPapra
+
+    # 1. Stale reference originally backfilled with blank name (papra_original_name=None).
+    indexable(store, doc="doc-stale-blank", kreuzakt_id=7, name=None)
+    assert store.ledger_get(ORG, "doc-stale-blank").papra_original_name is None
+
+    # 2. Unledgered seen doc whose name is blank in both `documents` and Papra.
+    store.record_document_seen(papra_org_id=ORG, papra_document_id="doc-unledgered-blank",
+                               name="", mime=PDF, ingested_via="mail")
+    papra = with_papra([{
+        "id": "doc-unledgered-blank", "organizationId": ORG, "name": "",
+        "mimeType": PDF, "content": "", "originalSha256Hash": HASH,
+        "isDeleted": False, "deletedAt": None,
+    }])
+
+    store.bump_generation()
+    result = await reconcile_generation(store, papra=papra)
+    assert result.requeued == 1 and result.enrolled == 1
+
+    store.set_setting("index_metadata_delivery", "true")
+    meta_papra = MetadataPapra()
+    for kz_id, doc_id in ((11, "doc-stale-blank"), (12, "doc-unledgered-blank")):
+        ref = store.ledger_get(ORG, doc_id)
+        assert ref is not None
+        assert ref.papra_original_name is None, (doc_id, ref.papra_original_name)
+        assert ref.name_protected is False
+        store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=doc_id,
+                                     kreuzakt_id=kz_id, generation=store.get_generation())
+        meta_papra.documents[(ORG, doc_id)] = {
+            "id": doc_id, "organizationId": ORG, "name": "",
+            "mimeType": PDF, "content": "", "documentDate": None, "notes": None,
+            "originalSha256Hash": HASH, "isDeleted": False, "deletedAt": None,
+        }
+        kz_doc = KzDocument(id=kz_id, title=f"Initialer Titel {doc_id}", description="",
+                            content="Text", document_date=None,
+                            original_filename=f"papra-{doc_id}-a1b2c3d4.pdf",
+                            updated_at="2026-12-01 10:00:00")
+        verdict = await deliver_metadata(
+            meta_papra, store, store.ledger_get(ORG, doc_id), kz_doc,
+            generation=store.get_generation(), fields=("name",),
+        )
+        assert verdict.name_action == "written", doc_id
+        assert meta_papra.documents[(ORG, doc_id)]["name"] == f"Initialer Titel {doc_id}"

@@ -491,7 +491,12 @@ async def test_the_ratio_boundary_is_inclusive(store, fake_kz, fake_papra):
 
     assert await deliver(store, fake_papra, "b" * 500) == "delivered"
 
+    # Second boundary case: Papra holds what we last delivered ("a" * 1000), so no conflict;
+    # offering 499 chars (< 0.5 * 1000) is refused by the shrink gate.
     shrink_store(store, fake_kz, fake_papra, held="a" * 1000, ratio="0.5")
+    store.ledger_record_delivery(papra_org_id=ORG, papra_document_id=DOC_ID,
+                                 delivered_at=KZ_UPDATED_AT, delivered_sha=sha("a" * 1000),
+                                 generation=store.get_generation())
     assert await deliver(store, fake_papra, "b" * 499) == SKIPPED_SHRINK
 
 
@@ -929,14 +934,16 @@ async def test_a_blocked_document_is_back_in_play_once_it_converges(store, fake_
     assert (ref.delivery_failures, ref.last_delivery_error_at) == (0, None)
     assert store.ledger_stats()["delivery_blocked"] == 0
 
-    # And it is back in the retry loop rather than merely un-counted: diverge it again and
-    # this pass writes, because the refusals it had were about a state it no longer is in.
+    # And it is back in the retry loop rather than merely un-counted: when Kreuzakt produces
+    # a newer extraction while Papra still holds our last delivered text, this pass writes
+    # because the refusals it had were about a state it no longer is in.
     papra.refusing = None                        # whatever it was about it, it is over
-    papra.document["content"] = PAPRA_TEXT
+    improved = KZ_TEXT + "\nZweite Seite verbessert"
+    fake_kz.document = kz_doc(content=improved)
     result = await verify_once(store, papra, fake_kz)
 
     assert result.repaired == 1
-    assert store.ledger_get(ORG, DOC_ID).delivered_sha == sha(KZ_TEXT)
+    assert store.ledger_get(ORG, DOC_ID).delivered_sha == sha(improved)
 
 
 async def test_a_read_error_does_not_count_toward_the_delivery_ceiling(store, fake_kz):
@@ -1192,22 +1199,28 @@ async def test_a_deletion_between_the_two_reads_costs_one_document_not_the_pass(
 
 # --- the convergence pass ---------------------------------------------------------
 
-async def test_papra_overwriting_us_is_detected_and_repaired(store, fake_papra, fake_kz):
-    """The defect v1 shipped: the ledger says delivered, and Papra's text is not ours.
+async def test_papra_overwriting_us_is_detected_as_conflict_and_not_overwritten(
+        store, fake_papra, fake_kz):
+    """Slice 13: once we delivered text, unexpected non-empty Papra divergence is a conflict.
 
-    This is not a hypothetical. Papra's own OCR worker runs on upload and on
-    `organizations:update` and writes the same column — measured, while our text sat
-    there — which is the whole reason the handover stops it.
+    Rather than silently overwriting text in Papra that no longer matches `delivered_sha`,
+    the convergence pass records a conflict and leaves Papra untouched until an operator
+    explicitly resolves it (Keep Papra or Replace with Kreuzakt).
     """
     open_gate(store)
-    indexed(store, fake_kz, delivered_sha=sha(KZ_TEXT))   # the ledger believes it is done
+    indexed(store, fake_kz, delivered_sha=sha(KZ_TEXT))   # we previously delivered KZ_TEXT
     fake_papra.document["content"] = PAPRA_TEXT
 
     result = await verify_once(store, fake_papra, fake_kz)
 
-    assert (result.scanned, result.diverged, result.repaired) == (1, 1, 1)
-    assert fake_papra.document["content"] == KZ_TEXT
-    assert store.ledger_get(ORG, DOC_ID).repair_count == 1
+    assert (result.scanned, result.diverged, result.repaired, result.conflicts) == (1, 1, 0, 1)
+    assert fake_papra.patch_calls == 0
+    assert fake_papra.document["content"] == PAPRA_TEXT
+    ref = store.ledger_get(ORG, DOC_ID)
+    assert ref.repair_count == 0
+    assert ref.delivery_failures == 0
+    assert ref.content_conflict_held_sha == sha(PAPRA_TEXT)
+    assert ref.content_conflict_new_sha == sha(KZ_TEXT)
 
 
 async def test_a_converged_document_is_left_alone(store, fake_papra, fake_kz):
@@ -1409,15 +1422,14 @@ async def test_repair_suppressed_after_two_divergences_in_24h(store, fake_papra,
     indexed(store, fake_kz)
 
     for _ in range(3):
-        # Papra's own OCR pass lands again between every pair of ours. That re-write is
-        # the scenario, not a shortcut: a document we repaired and that diverged again is
-        # a fight, and the count that decides to stop fighting is a count of losses.
-        fake_papra.document["content"] = PAPRA_TEXT
+        # Papra's column is cleared between every pair of passes (blank column is not a
+        # non-empty content conflict, so the pass keeps repairing until the 24h ceiling).
+        fake_papra.document["content"] = ""
         result = await verify_once(store, fake_papra, fake_kz)
 
     assert result.suppressed == 1
     assert fake_papra.patch_calls == 2               # passes 1 and 2 repaired, 3 held back
-    assert fake_papra.document["content"] == PAPRA_TEXT
+    assert fake_papra.document["content"] == ""
     assert any("diverged more than twice in 24h" in record.getMessage()
                for record in caplog.records)
     assert "this pass cannot say who wrote it" in caplog.text   # the neutral wording
@@ -1437,7 +1449,7 @@ async def test_a_suppressed_document_is_repaired_again_after_the_window(store, f
     open_gate(store)
     indexed(store, fake_kz)
     for _ in range(3):
-        fake_papra.document["content"] = PAPRA_TEXT      # the fight, as above
+        fake_papra.document["content"] = ""              # the fight, as above
         await verify_once(store, fake_papra, fake_kz)
     assert fake_papra.patch_calls == 2
 
@@ -1711,3 +1723,390 @@ def test_notes_never_exceed_papras_own_cap():
     """
     result = truncate_notes("wort " * 5000, limit=5000)
     assert len(result) <= 2048
+
+
+# --- Slice 13: fingerprint-protected content delivery & conflict resolution --------
+
+
+async def test_initial_delivery_with_no_delivered_sha_writes_normally(store, fake_papra, fake_kz):
+    """When delivered_sha is None (first delivery), existing Papra text is not a conflict."""
+    open_gate(store)
+    indexed(store, fake_kz, content=FULL_TEXT, delivered_sha=None)
+    fake_papra.document["content"] = DEGRADED_TEXT
+    ref = store.ledger_get(ORG, DOC_ID)
+
+    outcome = await deliver_content(fake_papra, store, ref, kz_doc(content=FULL_TEXT),
+                                    generation=1)
+
+    assert outcome == indexing.DELIVERED
+    assert fake_papra.document["content"] == FULL_TEXT
+    after = store.ledger_get(ORG, DOC_ID)
+    assert after.delivered_sha == sha(FULL_TEXT)
+    assert after.content_conflict_at is None
+
+
+async def test_subsequent_delivery_updates_cleanly_when_papra_still_matches_delivered_sha(
+        store, fake_papra, fake_kz):
+    """If Papra still holds our last delivered text, an improved Kreuzakt extraction lands."""
+    open_gate(store)
+    indexed(store, fake_kz, content=DEGRADED_TEXT, delivered_sha=sha(DEGRADED_TEXT))
+    fake_papra.document["content"] = DEGRADED_TEXT
+    ref = store.ledger_get(ORG, DOC_ID)
+
+    outcome = await deliver_content(fake_papra, store, ref, kz_doc(content=FULL_TEXT),
+                                    generation=1)
+
+    assert outcome == indexing.DELIVERED
+    assert fake_papra.document["content"] == FULL_TEXT
+    after = store.ledger_get(ORG, DOC_ID)
+    assert after.delivered_sha == sha(FULL_TEXT)
+    assert after.content_conflict_at is None
+
+
+async def test_diverged_papra_content_records_conflict_and_skips_without_patching(
+        store, fake_papra, fake_kz, caplog):
+    """Non-empty Papra text that differs from delivered_sha is never silently overwritten."""
+    open_gate(store)
+    caplog.set_level(logging.WARNING, logger="papra_suite.indexing")
+    indexed(store, fake_kz, content=FULL_TEXT, delivered_sha=sha(DEGRADED_TEXT))
+    edited = "Benutzer hat den Text manuell korrigiert"
+    fake_papra.document["content"] = edited
+    ref = store.ledger_get(ORG, DOC_ID)
+
+    outcome = await deliver_content(fake_papra, store, ref, kz_doc(content=FULL_TEXT),
+                                    generation=1)
+
+    assert outcome == indexing.SKIPPED_CONFLICT
+    assert fake_papra.patch_calls == 0
+    assert fake_papra.document["content"] == edited
+    after = store.ledger_get(ORG, DOC_ID)
+    assert after.delivered_sha == sha(DEGRADED_TEXT)
+    assert after.content_conflict_at is not None
+    assert after.content_conflict_held_sha == sha(edited)
+    assert after.content_conflict_new_sha == sha(FULL_TEXT)
+    assert len(store.ledger_list_content_conflicts()) == 1
+    assert "conflict" in caplog.text.lower()
+    assert "cas" in caplog.text.lower() or "compare-and-swap" in caplog.text.lower()
+
+
+async def test_resolve_keep_papra_protects_from_deliver_and_verify(store, fake_papra, fake_kz):
+    """Keep Papra sets content_protected=True, clears conflict, and blocks future writes."""
+    open_gate(store)
+    indexed(store, fake_kz, content=FULL_TEXT, delivered_sha=sha(DEGRADED_TEXT))
+    edited = "Manuelle Papra-Version"
+    fake_papra.document["content"] = edited
+    ref = store.ledger_get(ORG, DOC_ID)
+    assert await deliver_content(fake_papra, store, ref, kz_doc(content=FULL_TEXT),
+                                 generation=1) == indexing.SKIPPED_CONFLICT
+
+    res = await indexing.resolve_content_conflict(
+        fake_papra, fake_kz, store,
+        papra_org_id=ORG, papra_document_id=DOC_ID, action="keep_papra",
+    )
+    assert res == "kept-papra"
+    after = store.ledger_get(ORG, DOC_ID)
+    assert after.content_protected is True
+    assert after.content_conflict_at is None
+    assert store.ledger_list_content_conflicts() == []
+
+    # Future deliver_content returns SKIPPED_PROTECTED without PATCHing.
+    assert await deliver_content(fake_papra, store, ref, kz_doc(content=FULL_TEXT),
+                                 generation=1) == indexing.SKIPPED_PROTECTED
+    assert fake_papra.patch_calls == 0
+    assert fake_papra.document["content"] == edited
+
+    # Future verify_once skips early and counts protected, with no PATCH.
+    reads_before = fake_papra.get_calls
+    v = await verify_once(store, fake_papra, fake_kz)
+    assert (v.scanned, v.protected, v.diverged, v.repaired, v.conflicts) == (1, 1, 0, 0, 0)
+    assert fake_papra.patch_calls == 0
+    assert fake_papra.get_calls == reads_before
+
+
+async def test_resolve_replace_overwrites_even_across_shrink_gate_and_clears_protection(
+        store, fake_papra, fake_kz):
+    """Explicit Replace overwrites Papra, overrides shrink gate, updates sha, clears protection."""
+    open_gate(store)
+    # Kreuzakt text is shorter than Papra text so shrink gate would normally refuse.
+    indexed(store, fake_kz, content=DEGRADED_TEXT, delivered_sha=sha(KZ_TEXT))
+    fake_papra.document["content"] = FULL_TEXT
+    store.ledger_record_content_conflict(ORG, DOC_ID, held_sha=sha(FULL_TEXT),
+                                         new_sha=sha(DEGRADED_TEXT))
+    store.ledger_resolve_content_keep_papra(ORG, DOC_ID)
+    assert store.ledger_get(ORG, DOC_ID).content_protected is True
+
+    res = await indexing.resolve_content_conflict(
+        fake_papra, fake_kz, store,
+        papra_org_id=ORG, papra_document_id=DOC_ID, action="replace",
+    )
+
+    assert res == "replaced"
+    assert fake_papra.patch_calls == 1
+    assert fake_papra.document["content"] == DEGRADED_TEXT
+    after = store.ledger_get(ORG, DOC_ID)
+    assert after.delivered_sha == sha(DEGRADED_TEXT)
+    assert after.content_protected is False
+    assert after.content_conflict_at is None
+    assert after.content_conflict_held_sha is None
+    assert after.content_conflict_new_sha is None
+
+
+async def test_resolve_replace_still_enforces_generation_fence_and_deleted_guard(
+        store, fake_papra, fake_kz, monkeypatch):
+    """force_conflict=True never bypasses the generation fence or deleted-document guard."""
+    open_gate(store)
+    indexed(store, fake_kz, content=FULL_TEXT, delivered_sha=sha(DEGRADED_TEXT))
+    fake_papra.document["content"] = PAPRA_TEXT
+
+    # 1. Deleted document in Papra is still refused permanently.
+    fake_papra.document["isDeleted"] = True
+    with pytest.raises(IndexFailed) as exc_del:
+        await indexing.resolve_content_conflict(
+            fake_papra, fake_kz, store,
+            papra_org_id=ORG, papra_document_id=DOC_ID, action="replace",
+        )
+    assert exc_del.value.permanent is True
+    assert fake_papra.patch_calls == 0
+    fake_papra.document["isDeleted"] = False
+
+    # 2. Mid-flight generation bump during Papra GET still raises GenerationSuperseded.
+    real_get = fake_papra.get_document
+
+    async def get_then_bump(org_id, doc_id):
+        doc = await real_get(org_id, doc_id)
+        store.bump_generation()
+        return doc
+
+    monkeypatch.setattr(fake_papra, "get_document", get_then_bump)
+    with pytest.raises(GenerationSuperseded):
+        await indexing.resolve_content_conflict(
+            fake_papra, fake_kz, store,
+            papra_org_id=ORG, papra_document_id=DOC_ID, action="replace",
+        )
+    assert fake_papra.patch_calls == 0
+
+
+async def test_resolve_content_conflict_validation_and_edge_cases(store, fake_papra, fake_kz):
+    """Invalid action, missing row, unbound/stale row, and already-current outcomes."""
+    open_gate(store)
+    with pytest.raises(ValueError):
+        await indexing.resolve_content_conflict(
+            fake_papra, fake_kz, store,
+            papra_org_id=ORG, papra_document_id=DOC_ID, action="invalid",
+        )
+
+    with pytest.raises(KeyError):
+        await indexing.resolve_content_conflict(
+            fake_papra, fake_kz, store,
+            papra_org_id=ORG, papra_document_id="missing", action="keep_papra",
+        )
+    with pytest.raises(KeyError):
+        await indexing.resolve_content_conflict(
+            fake_papra, fake_kz, store,
+            papra_org_id=ORG, papra_document_id="missing", action="replace",
+        )
+
+    # Unbound reference raises IndexFailed.
+    store.ledger_upsert_reference(papra_org_id=ORG, papra_document_id="doc-unbound",
+                                  file_hash=HASH, papra_original_name=NAME)
+    with pytest.raises(IndexFailed):
+        await indexing.resolve_content_conflict(
+            fake_papra, fake_kz, store,
+            papra_org_id=ORG, papra_document_id="doc-unbound", action="replace",
+        )
+
+    # Stale generation raises IndexFailed.
+    indexed(store, fake_kz, content=FULL_TEXT, delivered_sha=sha(DEGRADED_TEXT))
+    store.bump_generation()
+    with pytest.raises(IndexFailed):
+        await indexing.resolve_content_conflict(
+            fake_papra, fake_kz, store,
+            papra_org_id=ORG, papra_document_id=DOC_ID, action="replace",
+        )
+
+    # Rebind to current generation; if Papra already matches, returns skipped-current & clears.
+    store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID,
+                                 kreuzakt_id=7, generation=2)
+    store.ledger_resolve_content_keep_papra(ORG, DOC_ID)
+    fake_papra.document["content"] = FULL_TEXT
+    res = await indexing.resolve_content_conflict(
+        fake_papra, fake_kz, store,
+        papra_org_id=ORG, papra_document_id=DOC_ID, action="replace",
+    )
+    assert res == SKIPPED_CURRENT
+    assert store.ledger_get(ORG, DOC_ID).content_protected is False
+    assert fake_papra.patch_calls == 0
+
+
+async def test_empty_extraction_preserves_prior_delivered_sha_and_active_conflict(
+        store, fake_papra, fake_kz):
+    """Empty extraction must never wipe an earlier delivered_sha or active conflict."""
+    open_gate(store)
+    t1 = "Erste ausgelieferte Transkription"
+    t2 = "Manuelle Bearbeitung in Papra"
+    t3 = "Spaetere neue Extraktion aus Kreuzakt"
+    indexed(store, fake_kz, content=t1, delivered_sha=sha(t1))
+    fake_papra.document["content"] = t2
+    ref = store.ledger_get(ORG, DOC_ID)
+
+    # First, non-empty divergence records a conflict.
+    assert await deliver_content(fake_papra, store, ref, kz_doc(content=t3),
+                                 generation=1) == indexing.SKIPPED_CONFLICT
+    conflict_before = store.ledger_get(ORG, DOC_ID)
+    assert conflict_before.delivered_sha == sha(t1)
+    assert conflict_before.content_conflict_at is not None
+
+    # Next, an empty extraction arrives: must NOT wipe delivered_sha or conflict state.
+    assert await deliver_content(fake_papra, store, conflict_before, kz_doc(content=""),
+                                 generation=1) == indexing.SKIPPED_EMPTY
+    after_empty = store.ledger_get(ORG, DOC_ID)
+    assert after_empty.delivered_sha == sha(t1)
+    assert after_empty.content_conflict_at == conflict_before.content_conflict_at
+    assert after_empty.content_conflict_held_sha == sha(t2)
+    assert after_empty.content_conflict_new_sha == sha(t3)
+
+    # Later, a non-empty extraction arrives: MUST still detect conflict and not overwrite Papra.
+    assert await deliver_content(fake_papra, store, after_empty, kz_doc(content=t3),
+                                 generation=1) == indexing.SKIPPED_CONFLICT
+    assert fake_papra.patch_calls == 0
+    assert fake_papra.document["content"] == t2
+
+
+async def test_forced_replace_does_not_clear_protection_when_generation_bumps_or_unbinds_mid_patch(
+        store, fake_papra, fake_kz, monkeypatch):
+    """If generation moves or binding drops during update_content, protection is NOT clobbered."""
+    open_gate(store)
+    indexed(store, fake_kz, content=FULL_TEXT, delivered_sha=sha(DEGRADED_TEXT))
+    fake_papra.document["content"] = PAPRA_TEXT
+    store.ledger_record_content_conflict(ORG, DOC_ID, held_sha=sha(PAPRA_TEXT),
+                                         new_sha=sha(FULL_TEXT))
+    store.ledger_resolve_content_keep_papra(ORG, DOC_ID)
+    ref = store.ledger_get(ORG, DOC_ID)
+    assert ref.content_protected is True and ref.delivered_sha == sha(DEGRADED_TEXT)
+
+    real_update = fake_papra.update_content
+
+    # (a) Unbind mid-PATCH: ledger_record_delivery refuses on WHERE kreuzakt_id IS NOT NULL.
+    async def update_then_unbind(org_id, doc_id, content):
+        res = await real_update(org_id, doc_id, content)
+        store.ledger_unbind(expected_kreuzakt_id=7, generation=1, reason="mid-patch unbind",
+                            papra_org_id=org_id, papra_document_id=doc_id)
+        return res
+
+    monkeypatch.setattr(fake_papra, "update_content", update_then_unbind)
+    await deliver_content(fake_papra, store, ref, kz_doc(content=FULL_TEXT),
+                          generation=1, force_conflict=True)
+    after_unbind = store.ledger_get(ORG, DOC_ID)
+    assert after_unbind.content_protected is True
+    assert after_unbind.delivered_sha == sha(DEGRADED_TEXT)
+
+    # (b) Rebind and bump generation mid-PATCH: raises GenerationSuperseded, nothing clobbered.
+    store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID,
+                                 kreuzakt_id=7, generation=1)
+    fake_papra.document["content"] = PAPRA_TEXT
+    ref = store.ledger_get(ORG, DOC_ID)
+
+    async def update_then_bump(org_id, doc_id, content):
+        res = await real_update(org_id, doc_id, content)
+        store.bump_generation()
+        return res
+
+    monkeypatch.setattr(fake_papra, "update_content", update_then_bump)
+    with pytest.raises(GenerationSuperseded):
+        await deliver_content(fake_papra, store, ref, kz_doc(content=FULL_TEXT),
+                              generation=1, force_conflict=True)
+    after_bump = store.ledger_get(ORG, DOC_ID)
+    assert after_bump.content_protected is True
+    assert after_bump.delivered_sha == sha(DEGRADED_TEXT)
+
+
+async def test_reverting_papra_back_to_delivered_sha_clears_stale_conflict_in_deliver_and_verify(
+        store, fake_papra, fake_kz):
+    """Once Papra converges back to delivered_sha, stale conflict metadata is cleared."""
+    open_gate(store)
+    t1 = KZ_TEXT
+    t2 = PAPRA_TEXT
+    indexed(store, fake_kz, content=t1, delivered_sha=sha(t1))
+
+    # 1. Trigger conflict, then revert Papra to t1 -> verify_once clears the conflict.
+    fake_papra.document["content"] = t2
+    v1 = await verify_once(store, fake_papra, fake_kz)
+    assert v1.conflicts == 1
+    assert len(store.ledger_list_content_conflicts()) == 1
+
+    fake_papra.document["content"] = t1
+    v2 = await verify_once(store, fake_papra, fake_kz)
+    assert (v2.diverged, v2.repaired, v2.conflicts) == (0, 0, 0)
+    assert fake_papra.patch_calls == 0
+    assert store.ledger_list_content_conflicts() == []
+    assert store.ledger_get(ORG, DOC_ID).content_conflict_at is None
+
+    # 2. Same scenario via deliver_content directly.
+    fake_papra.document["content"] = t2
+    ref = store.ledger_get(ORG, DOC_ID)
+    assert await deliver_content(fake_papra, store, ref, kz_doc(content=t1),
+                                 generation=1) == indexing.SKIPPED_CONFLICT
+    assert len(store.ledger_list_content_conflicts()) == 1
+
+    fake_papra.document["content"] = t1
+    assert await deliver_content(fake_papra, store, ref, kz_doc(content=t1),
+                                 generation=1) == SKIPPED_CURRENT
+    assert fake_papra.patch_calls == 0
+    assert store.ledger_list_content_conflicts() == []
+    assert store.ledger_get(ORG, DOC_ID).content_conflict_at is None
+
+
+async def test_resolve_replace_unbind_during_papra_get_raises_kreuzakt_id_superseded_without_patch(
+        store, fake_papra, fake_kz, monkeypatch):
+    """Same-generation unbind during papra.get_document aborts before update_content."""
+    open_gate(store)
+    indexed(store, fake_kz, content=FULL_TEXT, kreuzakt_id=7, delivered_sha=sha(DEGRADED_TEXT))
+    fake_papra.document["content"] = PAPRA_TEXT
+    store.ledger_record_content_conflict(ORG, DOC_ID, held_sha=sha(PAPRA_TEXT),
+                                         new_sha=sha(FULL_TEXT))
+
+    real_get = fake_papra.get_document
+
+    async def get_then_unbind(org_id, doc_id):
+        doc = await real_get(org_id, doc_id)
+        store.ledger_unbind(expected_kreuzakt_id=7, generation=1, reason="mid-get unbind",
+                            papra_org_id=org_id, papra_document_id=doc_id)
+        return doc
+
+    monkeypatch.setattr(fake_papra, "get_document", get_then_unbind)
+    with pytest.raises(indexing.KreuzaktIdSuperseded):
+        await indexing.resolve_content_conflict(
+            fake_papra, fake_kz, store,
+            papra_org_id=ORG, papra_document_id=DOC_ID, action="replace",
+        )
+    assert fake_papra.patch_calls == 0
+    assert fake_papra.document["content"] == PAPRA_TEXT
+
+
+async def test_same_generation_rebind_mid_patch_does_not_stamp_stale_sha_or_clear_protection(
+        store, fake_papra, fake_kz, monkeypatch):
+    """Same-generation rebind (7 -> 8) mid-PATCH must not stamp id=7's sha or clear protection."""
+    open_gate(store)
+    indexed(store, fake_kz, content=FULL_TEXT, kreuzakt_id=7, delivered_sha=sha(DEGRADED_TEXT))
+    fake_papra.document["content"] = PAPRA_TEXT
+    store.ledger_resolve_content_keep_papra(ORG, DOC_ID)
+    ref = store.ledger_get(ORG, DOC_ID)
+    assert ref.content_protected is True
+
+    real_update = fake_papra.update_content
+
+    async def update_then_rebind(org_id, doc_id, content):
+        res = await real_update(org_id, doc_id, content)
+        store.ledger_set_kreuzakt_id(papra_org_id=org_id, papra_document_id=doc_id,
+                                     kreuzakt_id=8, generation=1)
+        return res
+
+    monkeypatch.setattr(fake_papra, "update_content", update_then_rebind)
+    await deliver_content(fake_papra, store, ref, kz_doc(content=FULL_TEXT, doc_id=7),
+                          generation=1, force_conflict=True)
+
+    after = store.ledger_get(ORG, DOC_ID)
+    assert after.kreuzakt_id == 8
+    assert after.delivered_generation == 1
+    assert after.delivered_sha == sha(DEGRADED_TEXT)
+    assert after.content_protected is True

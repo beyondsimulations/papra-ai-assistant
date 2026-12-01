@@ -1374,6 +1374,19 @@ fault nor something a retry will fix — charging it the same way would retire r
 extractor being worse, which is the misattribution this file already had to correct once. The last
 refusal is stamped with the document and both lengths, so `refused=412` has somewhere to start.
 
+**Content conflict protection and explicit resolution.** Once the bridge has delivered text for a
+document (`delivered_sha` recorded), subsequent deliveries compare Papra's current text fingerprint
+against `delivered_sha` before writing. If Papra still holds what we delivered (or is blank),
+improved Kreuzakt text updates normally. If Papra holds different non-empty text, the bridge logs a
+warning, records a content conflict in the ledger, and leaves Papra untouched (`skipped-conflict`)
+rather than silently overwriting it. An operator resolves each conflict explicitly as either
+**Keep Papra** (marks `content_protected`, preventing future automated writes and convergence
+repairs) or **Replace with Kreuzakt** (explicitly overwrites Papra's text with Kreuzakt's, clears
+protection and conflict metadata, and overrides the shrink gate while still enforcing the generation
+fence and deleted-document guard). **Limitation:** Papra exposes no compare-and-swap or ETag on
+`content`, so a concurrent human edit landing in the read-then-write window between our GET and
+PATCH cannot be prevented atomically.
+
 **`check` reports the handover in the same breath as the config**, because the two
 questions an operator asks — "how far did this get" and "should I have restarted" — are
 one question. The lines are appended to what `check` already prints:
@@ -1541,10 +1554,24 @@ not-ours verdict above is the containment for those writes.
 ### Handing the title, date and note over
 
 The index holds a title, a date and a note for every indexed document, produced by the model
-sitting behind the index. `PAPRA_INDEX_METADATA_DELIVERY=true` puts them into Papra's
-human-visible `name`, `documentDate` and `notes`. It is a separate flag from content delivery
-on purpose: the text is a machine's transcription nobody reads in the UI, while the title is
-the thing the user renamed last Tuesday, and the two are handed over on different days.
+sitting behind the index. `PAPRA_INDEX_METADATA_DELIVERY=true` puts metadata into Papra. It is a
+separate flag from content delivery on purpose: the text is a machine's transcription nobody reads
+in the UI, while the title is the thing the user renamed last Tuesday, and the two are handed over
+on different days.
+
+**Launch metadata policy:**
+
+- **Existing archive titles are preserved.** When `papra-suite backfill` enrolls an existing archive
+  document that already has a non-empty `name` in Papra, it immediately marks `name_protected` so
+  backfill indexing never overwrites existing archive titles (unless an operator explicitly runs
+  `papra-suite metadata --force --yes-i-mean-it`).
+- **Initial titles are generated only for new documents.** Documents newly ingested via mail or
+  sweep start unprotected so automatic indexing writes an initial title; any subsequent human rename
+  triggers permanent `name_protected`.
+- **Automatic date, note, and description delivery is disabled at launch.** Automatic indexing and
+  the default `papra-suite metadata` invocation deliver `name` only (`LAUNCH_METADATA_FIELDS`).
+  Operators can still opt into date or note delivery explicitly via `papra-suite metadata --field
+  date` or `papra-suite metadata --field notes`.
 
 **What "on" means per field is: write it only where we can prove the field is still ours.**
 Papra offers no conditional write, so everything rests on what the ledger remembers, and the
@@ -1566,8 +1593,8 @@ rules are worth knowing before you flip because they decide what you will see in
   title and the note down with it. What this suite checks is the **shape**, not the source: it
   does not know whether a given day was read off the scan or stamped when the index finished the
   document, and it has no opinion about which one deserves to be the user's date field. So
-  before the flip, read `papra-suite metadata --dry-run` and count the `date=written` lines —
-  that is how many documents are about to receive a date they never had.
+  before opting into date delivery, read `papra-suite metadata --field date --dry-run` and count
+  the `date=written` lines — that is how many documents are about to receive a date they never had.
 - `notes` is truncated to this suite's own limit before it is compared, sent and recorded.
   What the ledger remembers is the string Papra received, not the model's longer original;
   recording the original would make our own truncation look like a human edit on the next
@@ -1609,8 +1636,9 @@ comes out:
 2. Decide whether you want the bridge's titles at all, and look at what it would do first.
    Delivery is refused while the flag is off, so read the verdicts from the legacy side by
    checking the index directly, or turn the flag on in a test deployment and run
-   `papra-suite metadata --dry-run`. The dry run prints one line per reference with
-   `name=`/`date=`/`notes=` verdicts and writes nothing — not even a protection flag.
+   `papra-suite metadata --dry-run`. By default the dry run previews `name=` verdicts only (pass
+   `--field date` or `--field notes` explicitly to preview those fields) and writes nothing — not
+   even a protection flag.
 3. Set `PAPRA_INDEX_METADATA_DELIVERY=true` and restart, leaving `PAPRA_LEGACY_WORKERS` as it
    is. `check` prints `metadata writer: two writers (title queue draining)`, and that is the
    arrangement you want for a minute: the flag has to be on before the queue can stop being

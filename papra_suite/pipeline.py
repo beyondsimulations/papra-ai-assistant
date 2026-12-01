@@ -810,7 +810,7 @@ async def _verification_loop(store: Store, papra: PapraClient, kz, *,
         try:
             result = await verify_once(store, papra, kz)
             if (result.diverged or result.suppressed or result.lookup_errors
-                    or result.blocked):
+                    or result.blocked or result.conflicts or result.protected):
                 # Silence means converged, which is the normal state and not worth a line
                 # every six hours. Anything else is the record of the column drifting.
                 # `blocked` belongs on this line rather than only in the store's one-time
@@ -818,9 +818,11 @@ async def _verification_loop(store: Store, papra: PapraClient, kz, *,
                 # still retired on the pass the operator is reading about.
                 logger.info(
                     "verification: %d scanned, %d diverged, %d repaired, %d suppressed, "
-                    "%d extraction-empty, %d read/repair errors, %d delivery-blocked",
+                    "%d extraction-empty, %d read/repair errors, %d delivery-blocked, "
+                    "%d conflicts, %d protected",
                     result.scanned, result.diverged, result.repaired, result.suppressed,
-                    result.empty, result.lookup_errors, result.blocked)
+                    result.empty, result.lookup_errors, result.blocked,
+                    result.conflicts, result.protected)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - the loop outlives a bad pass
@@ -1216,7 +1218,7 @@ def enqueue_ocr_job(store: Store, *, papra_org_id: str, document_id: str,
 
 def enqueue_index_job(store: Store, *, papra_org_id: str, document_id: str,
                       file_hash: str, name: str, mime: str, ingested_via: str,
-                      legacy_ocr: bool = True) -> str:
+                      legacy_ocr: bool = True, protect_name: bool = False) -> str:
     """Enqueue index work for one ingested document. Returns "" for a non-PDF.
 
     Three writes, in this order, because each crash has to leave something the
@@ -1264,25 +1266,27 @@ def enqueue_index_job(store: Store, *, papra_org_id: str, document_id: str,
     # `index_status` naming a document the operator already fixed — a reason that outlives its
     # problem, which is the failure mode of having a record at all.
     clear_oversized_skip(store, papra_org_id=papra_org_id, document_id=document_id)
+    baseline_name = name if (isinstance(name, str) and name.strip()) else None
+    seen_name = baseline_name or document_id
     store.ledger_upsert_reference(
         papra_org_id=papra_org_id, papra_document_id=document_id, file_hash=file_hash,
-        papra_original_name=name or None,
+        papra_original_name=baseline_name, protect_name=protect_name,
     )
     job_id = store.enqueue_job(
         kind="index",
         papra_org_id=papra_org_id,
         document_id=document_id,
         content_hash=file_hash,
-        payload={"file_hash": file_hash, "name": name},
+        payload={"file_hash": file_hash, "name": seen_name},
     )
     if legacy_ocr and not store.settings_flag("index_content_delivery") \
             and legacy_writers_enabled(store):
         store.enqueue_job(
             kind="ocr", papra_org_id=papra_org_id, document_id=document_id,
-            content_hash=file_hash, payload={"file_hash": file_hash, "name": name},
+            content_hash=file_hash, payload={"file_hash": file_hash, "name": seen_name},
         )
     store.record_document_seen(
-        papra_org_id=papra_org_id, papra_document_id=document_id, name=name, mime=mime,
+        papra_org_id=papra_org_id, papra_document_id=document_id, name=seen_name, mime=mime,
         ingested_via=ingested_via,
     )
     return job_id

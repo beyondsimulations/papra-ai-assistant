@@ -277,7 +277,8 @@ def _already_queued(store: Store, org: str, document_id: str, content_hash: str)
 
 
 def _queue(store: Store, org: str, document_id: str, *, file_hash: str, name: str,
-           standing: str, budget: _Budget, result: BackfillResult, dry_run: bool) -> None:
+           standing: str, budget: _Budget, result: BackfillResult, dry_run: bool,
+           protect_existing_name: bool = False) -> None:
     """Queue one document through the intake path — the only enqueue this command has.
 
     `enqueue_index_job` is the whole point of calling it: reference first, then the index job (and
@@ -303,9 +304,12 @@ def _queue(store: Store, org: str, document_id: str, *, file_hash: str, name: st
         else:
             result.stale_queued += 1
         return
-    job_id = enqueue_index_job(store, papra_org_id=org, document_id=document_id,
-                               file_hash=file_hash, name=name, mime=PDF_MIME,
-                               ingested_via=BACKFILL_INGESTED_VIA)
+    job_id = enqueue_index_job(
+        store, papra_org_id=org, document_id=document_id,
+        file_hash=file_hash, name=name, mime=PDF_MIME,
+        ingested_via=BACKFILL_INGESTED_VIA,
+        protect_name=(standing == UNLEDGERED and protect_existing_name),
+    )
     if not job_id:
         # `_is_pdf` accepted the name while the intake path refuses the mime: the two rules
         # disagree about this document, and a silent shortfall is the failure this command exists to
@@ -441,9 +445,11 @@ async def _consider(store: Store, papra, org: str, document: dict, generation: i
     if not budget.allows():
         result.remaining += 1
         return
+    raw_name = document.get("name")
+    has_existing_name = bool(isinstance(raw_name, str) and raw_name.strip())
     _queue(store, org, document_id, file_hash=file_hash or "",
-           name=document.get("name") or document_id, standing=standing, budget=budget,
-           result=result, dry_run=dry_run)
+           name=raw_name if has_existing_name else "", standing=standing, budget=budget,
+           result=result, dry_run=dry_run, protect_existing_name=has_existing_name)
 
 
 async def _walk_listing(store: Store, papra, org: str, generation: int, budget: _Budget,
@@ -512,7 +518,7 @@ def _queue_stale_references(store: Store, org: str, generation: int, budget: _Bu
                 result.remaining += 1
                 continue
             _queue(store, ref.papra_org_id, ref.papra_document_id, file_hash=ref.file_hash,
-                   name=ref.papra_original_name or ref.papra_document_id, standing=STALE,
+                   name=ref.papra_original_name or "", standing=STALE,
                    budget=budget, result=result, dry_run=dry_run)
         cursor = (refs[-1].papra_org_id, refs[-1].papra_document_id)
 

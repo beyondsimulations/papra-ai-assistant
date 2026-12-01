@@ -1423,6 +1423,9 @@ def test_ledger_ref_exposes_the_contract_fields_in_order():
         # and the refused-write history the convergence pass reads before it attempts a
         # repair -- defaulted, for the same reason the two above are:
         "delivery_failures", "last_delivery_error_at",
+        # Slice 13: content protection and conflict resolution columns, defaulted:
+        "content_protected", "content_conflict_at",
+        "content_conflict_held_sha", "content_conflict_new_sha",
     ]
 
 
@@ -1997,3 +2000,82 @@ def test_clearing_pass_state_is_a_compare_and_swap(store):
     # Nothing to clear is an answer, not an error, and it writes nothing.
     assert store.clear_setting("index_marks_rolling",
                                expected="2026-11-19T09:00:00+00:00|34") is False
+
+
+def test_content_conflict_lifecycle_and_listing(store):
+    """Recording, listing, resolving, and clearing content conflicts via delivery."""
+    for doc in ("doc-b", "doc-a", "doc-del"):
+        store.ledger_upsert_reference(papra_org_id="org-a", papra_document_id=doc,
+                                      file_hash=H, papra_original_name=f"{doc}.pdf")
+        store.ledger_set_kreuzakt_id(papra_org_id="org-a", papra_document_id=doc,
+                                     kreuzakt_id=7, generation=1)
+
+    store.ledger_record_content_conflict("org-a", "doc-b", held_sha="11" * 32, new_sha="22" * 32)
+    store.ledger_record_content_conflict("org-a", "doc-a", held_sha="33" * 32, new_sha="44" * 32)
+    store.ledger_record_content_conflict("org-a", "doc-del", held_sha="55" * 32, new_sha="66" * 32)
+    store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-del")
+
+    conflicts = store.ledger_list_content_conflicts()
+    assert [(r.papra_org_id, r.papra_document_id) for r in conflicts] == [
+        ("org-a", "doc-a"), ("org-a", "doc-b"),
+    ]
+    assert len(store.ledger_list_content_conflicts(limit=1)) == 1
+    assert conflicts[0].content_conflict_held_sha == "33" * 32
+    assert conflicts[0].content_conflict_new_sha == "44" * 32
+    assert conflicts[0].content_conflict_at is not None
+    assert conflicts[0].content_protected is False
+
+    # Keep Papra sets content_protected=True and clears conflict metadata.
+    assert store.ledger_resolve_content_keep_papra("org-a", "doc-a") is True
+    assert store.ledger_resolve_content_keep_papra("org-a", "missing") is False
+    kept = store.ledger_get("org-a", "doc-a")
+    assert kept.content_protected is True
+    assert kept.content_conflict_at is None
+    assert kept.content_conflict_held_sha is None
+    assert kept.content_conflict_new_sha is None
+
+    # Replace clears both content_protected and conflict metadata.
+    assert store.ledger_resolve_content_replace("org-a", "doc-a") is True
+    assert store.ledger_resolve_content_replace("org-a", "missing") is False
+    unprotected = store.ledger_get("org-a", "doc-a")
+    assert unprotected.content_protected is False
+    assert unprotected.content_conflict_at is None
+
+    # Recording a delivery clears conflict metadata too.
+    store.ledger_record_delivery(
+        papra_org_id="org-a", papra_document_id="doc-b",
+        delivered_at="2026-12-01T10:00:00+00:00", delivered_sha="22" * 32, generation=1,
+    )
+    delivered = store.ledger_get("org-a", "doc-b")
+    assert delivered.content_conflict_at is None
+    assert delivered.content_conflict_held_sha is None
+    assert delivered.content_conflict_new_sha is None
+    assert store.ledger_list_content_conflicts() == []
+
+
+def test_protected_content_row_rejects_conflict_recording_and_is_excluded_from_listing(store):
+    """content_protected=1 rows must never acquire or surface phantom content conflicts."""
+    store.ledger_upsert_reference(papra_org_id="org-a", papra_document_id="doc-prot",
+                                  file_hash=H, papra_original_name="doc-prot.pdf")
+    store.ledger_set_kreuzakt_id(papra_org_id="org-a", papra_document_id="doc-prot",
+                                 kreuzakt_id=7, generation=1)
+    assert store.ledger_resolve_content_keep_papra("org-a", "doc-prot") is True
+
+    # Recording a conflict on a protected row is a no-op.
+    store.ledger_record_content_conflict("org-a", "doc-prot", held_sha="11" * 32, new_sha="22" * 32)
+    ref = store.ledger_get("org-a", "doc-prot")
+    assert ref.content_protected is True
+    assert ref.content_conflict_at is None
+    assert ref.content_conflict_held_sha is None
+    assert ref.content_conflict_new_sha is None
+    assert store.ledger_list_content_conflicts() == []
+
+    # Even if a protected row already has stale conflict columns in SQLite, listing excludes it.
+    with store._conn:
+        store._conn.execute(
+            "UPDATE index_ledger SET content_conflict_at = ?,"
+            " content_conflict_held_sha = ?, content_conflict_new_sha = ?"
+            " WHERE papra_org_id = ? AND papra_document_id = ?",
+            ("2026-12-01T10:00:00+00:00", "11" * 32, "22" * 32, "org-a", "doc-prot"),
+        )
+    assert store.ledger_list_content_conflicts() == []
