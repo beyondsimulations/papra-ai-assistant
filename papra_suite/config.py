@@ -133,6 +133,16 @@ def _require(env: Mapping[str, str], name: str) -> str:
     return value
 
 
+def _optional(env: Mapping[str, str], name: str, default: str = "") -> str:
+    value = env.get(name, "").strip()
+    if not value:
+        return default
+    if _has_control_chars(value):
+        # Do not echo the value: it may be a secret.
+        raise ConfigError(f"{name} must not contain control characters")
+    return value
+
+
 def _require_base_url(env: Mapping[str, str], name: str) -> str:
     # Validate the post-rstrip result: a slash-only value like "/" passes the
     # non-empty check but strips to "", which would make every client call fail
@@ -452,6 +462,12 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
 
     allowed_senders = parse_allowlist(env.get("PAPRA_ALLOWED_SENDERS", ""))
 
+    # True keeps today's behaviour (the ocr/title loops run and the legacy index job
+    # is enqueued); the handover sets it false to stop those producers for good.
+    # Parsed before the legacy LLM settings so those four variables are optional
+    # once the legacy workers are turned off.
+    legacy_workers = _bool_env(env, "PAPRA_LEGACY_WORKERS", True)
+
     from papra_suite.model_policy import parse_approved_origin, validate_model_url
 
     raw_approved_origin = env.get("PAPRA_APPROVED_MODEL_ORIGIN", "")
@@ -463,25 +479,39 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     else:
         approved_model_origin = ""
 
-    if approved_model_origin:
-        try:
-            llm_base_url = validate_model_url(
-                env.get("LLM_BASE_URL", ""), approved_origin=approved_model_origin
-            )
-        except ValueError:
-            raise ConfigError("LLM_BASE_URL: model_origin_unapproved") from None
-        _require_base_url({**env, "LLM_BASE_URL": llm_base_url}, "LLM_BASE_URL")
+    raw_llm_base_url = env.get("LLM_BASE_URL", "")
+    if legacy_workers or raw_llm_base_url.strip():
+        if approved_model_origin:
+            try:
+                llm_base_url = validate_model_url(
+                    raw_llm_base_url, approved_origin=approved_model_origin
+                )
+            except ValueError:
+                raise ConfigError("LLM_BASE_URL: model_origin_unapproved") from None
+            _require_base_url({**env, "LLM_BASE_URL": llm_base_url}, "LLM_BASE_URL")
+        else:
+            llm_base_url = _require_base_url(env, "LLM_BASE_URL")
     else:
-        llm_base_url = _require_base_url(env, "LLM_BASE_URL")
+        llm_base_url = ""
+
+    llm_api_key = (
+        _require(env, "LLM_API_KEY") if legacy_workers else _optional(env, "LLM_API_KEY")
+    )
+    title_model = (
+        _require(env, "TITLE_MODEL") if legacy_workers else _optional(env, "TITLE_MODEL")
+    )
+    ocr_model = (
+        _require(env, "OCR_MODEL") if legacy_workers else _optional(env, "OCR_MODEL")
+    )
 
     return AppConfig(
         papra_base_url=_require_base_url(env, "PAPRA_BASE_URL"),
         papra_api_key=_require(env, "PAPRA_API_KEY"),
         llm_base_url=llm_base_url,
-        llm_api_key=_require(env, "LLM_API_KEY"),
+        llm_api_key=llm_api_key,
         approved_model_origin=approved_model_origin,
-        title_model=_require(env, "TITLE_MODEL"),
-        ocr_model=_require(env, "OCR_MODEL"),
+        title_model=title_model,
+        ocr_model=ocr_model,
         admin_password=_require(env, "ADMIN_PASSWORD"),
         dashboard_host=host,
         dashboard_port=port,
@@ -506,9 +536,7 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
                                          ("refuse", "fill_only", "allow")),
         content_shrink_ratio=_fraction_env(env, "PAPRA_CONTENT_SHRINK_RATIO", 0.5),
         index_metadata_delivery=_bool_env(env, "PAPRA_INDEX_METADATA_DELIVERY", False),
-        # True keeps today's behaviour (the ocr/title loops run and the legacy index job
-        # is enqueued); the handover sets it false to stop those producers for good.
-        legacy_workers=_bool_env(env, "PAPRA_LEGACY_WORKERS", True),
+        legacy_workers=legacy_workers,
         index_max_attempts=_positive_int_env(env, "PAPRA_INDEX_MAX_ATTEMPTS", 3),
         index_search_scan_rows=_positive_int_env(env, "PAPRA_INDEX_SEARCH_SCAN_ROWS", 500),
         index_poll_interval_s=_positive_float_env(env, "PAPRA_INDEX_POLL_INTERVAL_S", 2.0),

@@ -979,3 +979,42 @@ async def test_a_prune_that_fails_does_not_stop_the_sweep(tmp_path, caplog):
     assert any("could not prune ingest events" in record.getMessage()
                for record in caplog.records)
     store.close()
+
+
+async def test_serve_runs_without_legacy_llm_config_when_legacy_workers_false(
+        tmp_path, monkeypatch):
+    """With PAPRA_LEGACY_WORKERS=false, serve starts and stops cleanly with all four
+    legacy LLM env vars omitted and never constructs LLMClient."""
+    import papra_suite.pipeline as pipeline_mod
+
+    def forbidden_llm(*args, **kwargs):
+        pytest.fail("LLMClient must not be constructed when legacy_workers is False")
+
+    monkeypatch.setattr(pipeline_mod, "LLMClient", forbidden_llm)
+
+    env = {
+        k: v for k, v in BASE_ENV.items()
+        if k not in ("LLM_BASE_URL", "LLM_API_KEY", "TITLE_MODEL", "OCR_MODEL")
+    }
+    env["PAPRA_LEGACY_WORKERS"] = "false"
+    env["DATA_DIR"] = str(tmp_path)
+    config = load_config(env)
+
+    store = Store(tmp_path / "state.db")
+    store.migrate()
+    stop = asyncio.Event()
+    names: list[str] = []
+
+    async def snapshot_then_stop():
+        await asyncio.sleep(0)
+        names.extend(task.get_name() for task in asyncio.all_tasks())
+        stop.set()
+
+    asyncio.get_running_loop().create_task(snapshot_then_stop())
+    await serve(config, stop=stop, store=store)
+
+    assert "ocr-worker" not in names
+    assert "title-worker" not in names
+    assert "index-worker" in names
+    assert not _dangling_serve_tasks()
+    store.close()

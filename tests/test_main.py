@@ -1216,3 +1216,31 @@ def test_preflight_subcommand_is_not_registered(monkeypatch, capsys):
         main()
     assert model_exc.value.code == 0
     assert "model-preflight" in capsys.readouterr().out
+
+
+def test_check_and_check_json_succeed_without_legacy_llm_vars_when_legacy_workers_false(
+        monkeypatch, tmp_path, capsys):
+    import json
+
+    for var in ("LLM_BASE_URL", "LLM_API_KEY", "TITLE_MODEL", "OCR_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    for key, value in BASE_ENV.items():
+        if key not in ("LLM_BASE_URL", "LLM_API_KEY", "TITLE_MODEL", "OCR_MODEL"):
+            monkeypatch.setenv(key, value)
+    monkeypatch.setenv("PAPRA_LEGACY_WORKERS", "false")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+
+    monkeypatch.setattr(sys, "argv", ["papra-suite", "check"])
+    assert main() == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "config ok; store migrated" in captured.out
+    assert "content writer: none (handover window)" in captured.out
+
+    monkeypatch.setattr(sys, "argv", ["papra-suite", "check", "--json"])
+    assert main() == 0
+    captured_json = capsys.readouterr()
+    assert captured_json.err == ""
+    payload = json.loads(captured_json.out)
+    assert payload["content_writer"]["legacy_workers"] is False
+    assert payload["metadata_writer"]["legacy_workers"] is False

@@ -61,23 +61,13 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False)
 
 
-class RingBufferHandler(logging.Handler):
-    def __init__(self, store) -> None:
-        super().__init__()
-        self._store = store
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            self._store.append_log_line(
-                ts=datetime.now(UTC).isoformat(),
-                level=record.levelname,
-                line=self.format(record),
-            )
-        except Exception:  # noqa: BLE001 - logging must never crash the app
-            self.handleError(record)
-
-
 def setup_logging(store=None) -> None:
+    """Install redacted JSON-line logging on stdout.
+
+    ``store`` is accepted for caller compatibility and ignored: logs are emitted
+    exclusively to stdout and never written to SQLite.
+    """
+    del store
     root = logging.getLogger()
     root.handlers.clear()
     root.setLevel(logging.INFO)
@@ -86,9 +76,3 @@ def setup_logging(store=None) -> None:
     stream.setFormatter(JsonFormatter())
     stream.addFilter(RedactingFilter())
     root.addHandler(stream)
-
-    if store is not None:
-        ring = RingBufferHandler(store)
-        ring.setFormatter(logging.Formatter("%(name)s: %(message)s"))
-        ring.addFilter(RedactingFilter())
-        root.addHandler(ring)

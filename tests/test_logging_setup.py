@@ -1,18 +1,25 @@
 import json
 import logging
+import sys
 
 import pytest
 
-from papra_suite.logging_setup import SECRET_REGISTRY, setup_logging
+from papra_suite import logging_setup
+from papra_suite.logging_setup import (
+    SECRET_REGISTRY,
+    JsonFormatter,
+    RedactingFilter,
+    setup_logging,
+)
 from papra_suite.store import Store
 
 
 @pytest.fixture(autouse=True)
 def _isolate_root_logger():
     """Snapshot the root logger's handlers before each test and restore them
-    after, so setup_logging's handlers (especially the RingBufferHandler
-    holding a closed store) cannot leak into later tests. Secret-registry
-    isolation is hoisted to the root conftest.py (one mechanism, one place)."""
+    after, so setup_logging's handlers cannot leak into later tests.
+    Secret-registry isolation is hoisted to the root conftest.py (one
+    mechanism, one place)."""
     root = logging.getLogger()
     saved_handlers = list(root.handlers)
     yield
@@ -25,6 +32,28 @@ def store(tmp_path):
     store.migrate()
     yield store
     store.close()
+
+
+def test_ring_buffer_handler_is_not_exported():
+    assert not hasattr(logging_setup, "RingBufferHandler")
+
+
+def test_setup_logging_installs_only_redacted_stdout_json_handler(store, capsys):
+    setup_logging(store)
+    root = logging.getLogger()
+    assert len(root.handlers) == 1
+    handler = root.handlers[0]
+    assert isinstance(handler, logging.StreamHandler)
+    assert handler.stream is sys.stdout
+    assert isinstance(handler.formatter, JsonFormatter)
+    assert any(isinstance(f, RedactingFilter) for f in handler.filters)
+
+    logging.getLogger("test").warning("watch out")
+    assert store.recent_log_lines(limit=10) == []
+    line = capsys.readouterr().out.strip().splitlines()[-1]
+    payload = json.loads(line)
+    assert payload["level"] == "WARNING"
+    assert payload["message"] == "watch out"
 
 
 def test_output_is_json_lines_with_expected_keys(store, capsys):
@@ -60,19 +89,6 @@ def test_short_secrets_are_redacted(store, capsys):
     assert "[REDACTED]" in json.loads(line)["message"]
 
 
-def test_ring_buffer_receives_lines(store):
-    setup_logging(store)
-    logging.getLogger("test").warning("watch out")
-    lines = store.recent_log_lines(limit=10)
-    assert any("watch out" in line for _, _, line in lines)
-    # Pin the ring buffer's ts tz-awareness, like the stdout sink's.
-    assert all(ts.endswith("+00:00") for ts, _, _ in lines)
-    # Pin the level: the WARNING record must be stored as "WARNING", not a
-    # hardcoded "INFO".
-    warning_entries = [(ts, level, line) for ts, level, line in lines if "watch out" in line]
-    assert warning_entries and warning_entries[0][1] == "WARNING"
-
-
 def test_json_output_keeps_unicode_readable(store, capsys):
     """ensure_ascii=False must be kept: non-ASCII characters (e.g. an en
     dash) must appear literally in the raw stdout JSON, not as a \u2013
@@ -85,20 +101,12 @@ def test_json_output_keeps_unicode_readable(store, capsys):
     assert "\\u2013" not in line  # ...not the escaped form
 
 
-def test_ring_buffer_lines_are_redacted(store):
-    SECRET_REGISTRY.add("hunter2-hunter2")
-    setup_logging(store)
-    logging.getLogger("test").error("auth error, password=hunter2-hunter2")
-    lines = store.recent_log_lines(limit=10)
-    assert all("hunter2-hunter2" not in line for _, _, line in lines)
-
-
-def test_ring_buffer_never_raises_after_store_close(store, capsys):
-    """After the store is closed, the RingBufferHandler's emit must swallow
-    the ProgrammingError via its except/handleError guard — logging must
-    never crash the app — while the stdout sink keeps emitting."""
+def test_logging_never_writes_to_sqlite_or_depends_on_open_store(store, capsys):
+    """Even when passed a store for compatibility, setup_logging writes zero
+    rows to SQLite and keeps emitting cleanly after the store is closed."""
     setup_logging(store)
     logging.getLogger("test").info("before close")
+    assert store.recent_log_lines(limit=10) == []
     store.close()
 
     logging.getLogger("test").info("after close")  # must not raise
@@ -108,7 +116,7 @@ def test_ring_buffer_never_raises_after_store_close(store, capsys):
     assert "after close" in out
 
 
-def test_exception_text_is_redacted_in_both_sinks(store, capsys):
+def test_exception_text_is_redacted_in_stdout(store, capsys):
     SECRET_REGISTRY.add("sup3r-secret-token")
     setup_logging(store)
     try:
@@ -121,25 +129,19 @@ def test_exception_text_is_redacted_in_both_sinks(store, capsys):
     payload = json.loads(stdout_line)
     assert "sup3r-secret-token" not in payload["exc_info"]
     assert "[REDACTED]" in payload["exc_info"]
-
-    ring_lines = store.recent_log_lines(limit=10)
-    matching = [line for _, _, line in ring_lines if "boom" in line]
-    assert matching, "expected the error line in the ring buffer"
-    assert all("sup3r-secret-token" not in line for line in matching)
-    assert any("[REDACTED]" in line for line in matching)
+    assert store.recent_log_lines(limit=10) == []
 
 
 def test_setup_logging_is_idempotent(store, capsys):
     """Pins root.handlers.clear(): without it a second setup_logging call
-    duplicates every handler, so each logged line is emitted (and stored)
-    once per setup call."""
+    duplicates the handler, so each logged line is emitted once per setup call."""
     setup_logging(store)
     setup_logging(store)
+    assert len(logging.getLogger().handlers) == 1
     logging.getLogger("test").info("idempotency sentinel line")
     raw = capsys.readouterr().out
     assert raw.count("idempotency sentinel line") == 1
-    lines = store.recent_log_lines(limit=10)
-    assert sum("idempotency sentinel line" in line for _, _, line in lines) == 1
+    assert store.recent_log_lines(limit=10) == []
 
 
 def test_register_config_secrets_adds_all_env_secrets(store, capsys):

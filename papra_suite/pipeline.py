@@ -440,23 +440,24 @@ async def serve(config, *, stop: asyncio.Event | None = None,
     # thing to get right for no gain — and unlike the jobs table, a stale row here
     # costs disk and a longer listing, never correctness.
     _prune_ingest_events_quietly(store)
-    setup_logging(store)
+    setup_logging()
     register_config_secrets(config)
 
     built_clients: list = []
     if papra is None:
         papra = PapraClient(config.papra_base_url, config.papra_api_key)
         built_clients.append(papra)
-    if ocr_llm is None:
-        ocr_llm = LLMClient(config.llm_base_url, config.llm_api_key,
-                            config.ocr_model, timeout_s=300.0,
-                            approved_origin=config.approved_model_origin or None)
-        built_clients.append(ocr_llm)
-    if title_llm is None:
-        title_llm = LLMClient(config.llm_base_url, config.llm_api_key,
-                              config.title_model, timeout_s=300.0,
-                              approved_origin=config.approved_model_origin or None)
-        built_clients.append(title_llm)
+    if config.legacy_workers:
+        if ocr_llm is None:
+            ocr_llm = LLMClient(config.llm_base_url, config.llm_api_key,
+                                config.ocr_model, timeout_s=300.0,
+                                approved_origin=config.approved_model_origin or None)
+            built_clients.append(ocr_llm)
+        if title_llm is None:
+            title_llm = LLMClient(config.llm_base_url, config.llm_api_key,
+                                  config.title_model, timeout_s=300.0,
+                                  approved_origin=config.approved_model_origin or None)
+            built_clients.append(title_llm)
     if kreuzakt is None:
         kreuzakt = KreuzaktClient(config.kreuzakt_base_url)
         built_clients.append(kreuzakt)

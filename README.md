@@ -52,9 +52,9 @@ listener test imports directly because the SDK's client speaks it, not `httpx`).
 | Variable | Notes |
 |---|---|
 | `PAPRA_BASE_URL`, `PAPRA_API_KEY` | the Papra instance, e.g. `http://papra:1221` |
-| `LLM_BASE_URL`, `LLM_API_KEY` | OCR + titles: OpenAI-compatible base URL root (no `/v1` path here); when `PAPRA_APPROVED_MODEL_ORIGIN` is set, must match that origin |
-| `PAPRA_APPROVED_MODEL_ORIGIN` | optional canonical `http(s)://host[:port]` model origin (e.g. `https://bifrost.example.ts.net` for Bifrost or any local/tailnet OpenAI-compatible router). When set, startup enforces `LLM_BASE_URL` against it and `papra-suite model-preflight` validates Kreuzakt's reported model origins against it; when unset, `model-preflight` fails closed with `approved_model_origin_missing` |
-| `TITLE_MODEL`, `OCR_MODEL` | model names on that endpoint |
+| `LLM_BASE_URL`, `LLM_API_KEY` | legacy OCR + titles: OpenAI-compatible base URL root (no `/v1` path here); optional when `PAPRA_LEGACY_WORKERS=false` (still validated if set, including against `PAPRA_APPROVED_MODEL_ORIGIN` when configured) |
+| `PAPRA_APPROVED_MODEL_ORIGIN` | optional canonical `http(s)://host[:port]` model origin (e.g. `https://bifrost.example.ts.net` for Bifrost or any local/tailnet OpenAI-compatible router). When set, startup enforces `LLM_BASE_URL` (whenever provided) against it and `papra-suite model-preflight` validates Kreuzakt's reported model origins against it; when unset, `model-preflight` fails closed with `approved_model_origin_missing` |
+| `TITLE_MODEL`, `OCR_MODEL` | legacy model names on that endpoint; optional when `PAPRA_LEGACY_WORKERS=false` |
 | `ADMIN_PASSWORD` | dashboard login |
 | `PAPRA_ALLOWED_SENDERS` | `me@example.com, family.example.com` — see below |
 | `DATA_DIR` | defaults to `/app/data`; the SQLite file lives here |
@@ -66,7 +66,7 @@ listener test imports directly because the SDK's client speaks it, not `httpx`).
 | `PAPRA_INDEX_CONTENT_DELIVERY` | default `false` — see "Handing the `content` column over" |
 | `PAPRA_CONTENT_SHRINK_POLICY`, `PAPRA_CONTENT_SHRINK_RATIO` | default `refuse` and `0.5`. How much text a delivery may take away from Papra while the content flag is on: `refuse` (default), `fill_only`, or `allow`. A policy name outside those three, or a ratio outside `0 < r <= 1`, is a startup refusal naming the variable — see "How much text a delivery may take away" |
 | `PAPRA_INDEX_METADATA_DELIVERY` | default `false` — see "Handing the title, date and note over" |
-| `PAPRA_LEGACY_WORKERS` | default `true` — this suite's OCR and title workers keep writing; flipping it off is the handover |
+| `PAPRA_LEGACY_WORKERS` | default `true` — this suite's OCR and title workers keep writing; flipping it to `false` is the handover and makes `LLM_BASE_URL`, `LLM_API_KEY`, `TITLE_MODEL`, and `OCR_MODEL` optional (legacy `LLMClient` instances and workers are not created) |
 | `PAPRA_INDEX_MAX_ATTEMPTS`, `PAPRA_INDEX_POLL_INTERVAL_S`, `PAPRA_INDEX_WAIT_TIMEOUT_S`, `PAPRA_INDEX_QUERY_MAX_CHARS`, `PAPRA_INDEX_SEARCH_SCAN_ROWS` | optional tuning of the index pipeline |
 | `PAPRA_MCP_URL` | the public URL of the MCP listener, e.g. `https://papra-mcp.ts.net`; it is what the Host and Origin allow-lists are built from, so a listener that is enabled without it refuses to start |
 | `PAPRA_MCP_HOST`, `PAPRA_MCP_PORT` | the bind, defaulting to `127.0.0.1:8765`. Anything but loopback needs the `mcp_bind_nonloopback` setting as well — see "Publishing the index to an agent" |
@@ -131,8 +131,14 @@ SQLite across restart. `jobs --json` exposes the existing `error`,
 failures retain bounded failure handling. Deferrals store and log only fixed
 safe reason codes, not upstream text.
 
-Mailboxes (IMAP host, credentials, poll interval, delete-after-download) are
-stored in the database, not in the environment.
+### Configuration ownership and logging
+
+Configuration and state are split cleanly between the environment and SQLite (`DATA_DIR/state.db`):
+
+- **Environment variables** own deployment URLs, secrets, feature/handover flags, tuning limits, and `PAPRA_ALLOWED_SENDERS`. When `PAPRA_LEGACY_WORKERS=false`, `LLM_BASE_URL`, `LLM_API_KEY`, `TITLE_MODEL`, and `OCR_MODEL` are optional (if provided, they are still validated on startup).
+- **SQLite (`DATA_DIR/state.db`)** owns organisations, mailboxes (IMAP host, credentials, poll interval, delete-after-download, cursors), MCP tokens and their allowed organisations, jobs, runtime settings, and the index ledger.
+
+**Logging:** `papra-suite serve` emits logs exclusively as secret-redacted JSON lines to `stdout` (inspect with `docker logs` or your process supervisor). Runtime log lines are not written to SQLite.
 
 ### The allow-list, and what it does when it is empty
 
@@ -614,7 +620,7 @@ page one, every bound index id stops being current — the corpus reads as backl
 re-derives it — the brakes come back **permissive**, because an absent row means "nothing is being
 held", and the count of oversized documents restarts from the next refusal: it was always "seen since
 the record began", never a census of the corpus |
-| `log_lines` ring buffer | the in-app log history |
+| `log_lines` (historical table, unused) | runtime logs are emitted exclusively as redacted JSON lines to `stdout` (`docker logs`), not stored in SQLite |
 | `ingest_events` | the 90-day "why was this skipped" window |
 
 **The documents themselves are safe in Papra**, and re-ingest converges instead of

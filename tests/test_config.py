@@ -741,3 +741,84 @@ def test_sweep_interval_zero_still_means_do_not_sweep(tmp_path):
     assert config.sweep_interval_s == 0
     with pytest.raises(ConfigError, match="SWEEP_INTERVAL_S"):
         load_config({**BASE_ENV, "DATA_DIR": str(tmp_path), "SWEEP_INTERVAL_S": "-1"})
+
+
+# --- optional legacy LLM env vars when PAPRA_LEGACY_WORKERS=false -------------------------
+
+LEGACY_LLM_VARS = ("LLM_BASE_URL", "LLM_API_KEY", "TITLE_MODEL", "OCR_MODEL")
+
+
+def _env_without_legacy_llm(**extra):
+    env = {k: v for k, v in BASE_ENV.items() if k not in LEGACY_LLM_VARS}
+    env["PAPRA_LEGACY_WORKERS"] = "false"
+    env.update(extra)
+    return env
+
+
+def test_legacy_llm_vars_are_optional_when_legacy_workers_is_false():
+    config = load_config(_env_without_legacy_llm())
+
+    assert config.legacy_workers is False
+    assert config.llm_base_url == ""
+    assert config.llm_api_key == ""
+    assert config.title_model == ""
+    assert config.ocr_model == ""
+
+
+def test_legacy_llm_vars_optional_with_approved_origin_set_when_legacy_workers_is_false():
+    config = load_config(_env_without_legacy_llm(
+        PAPRA_APPROVED_MODEL_ORIGIN="https://bifrost.example.ts.net",
+    ))
+
+    assert config.legacy_workers is False
+    assert config.approved_model_origin == "https://bifrost.example.ts.net"
+    assert config.llm_base_url == ""
+
+
+def test_legacy_llm_vars_still_validated_when_provided_with_legacy_workers_false():
+    # Malformed LLM_BASE_URL still fails closed when explicitly provided.
+    with pytest.raises(ConfigError, match="LLM_BASE_URL"):
+        load_config(_env_without_legacy_llm(LLM_BASE_URL="not-a-url"))
+
+    with pytest.raises(ConfigError, match="LLM_BASE_URL"):
+        load_config(_env_without_legacy_llm(LLM_BASE_URL="http://llm:8000/v1"))
+
+    # Unapproved LLM_BASE_URL still fails closed against PAPRA_APPROVED_MODEL_ORIGIN.
+    with pytest.raises(ConfigError, match="LLM_BASE_URL: model_origin_unapproved"):
+        load_config(_env_without_legacy_llm(
+            PAPRA_APPROVED_MODEL_ORIGIN="https://bifrost.example.ts.net",
+            LLM_BASE_URL="https://evil.example",
+        ))
+
+    # Approved LLM_BASE_URL is accepted and normalized.
+    config = load_config(_env_without_legacy_llm(
+        PAPRA_APPROVED_MODEL_ORIGIN="https://bifrost.example.ts.net",
+        LLM_BASE_URL="https://bifrost.example.ts.net/",
+        LLM_API_KEY="  sk-optional  ",
+        TITLE_MODEL="  qwen3-4b  ",
+        OCR_MODEL="  qwen3-vl-8b  ",
+    ))
+    assert config.llm_base_url == "https://bifrost.example.ts.net"
+    assert config.llm_api_key == "sk-optional"
+    assert config.title_model == "qwen3-4b"
+    assert config.ocr_model == "qwen3-vl-8b"
+
+    # Control characters in optional string vars are still rejected.
+    for var in ("LLM_API_KEY", "TITLE_MODEL", "OCR_MODEL"):
+        with pytest.raises(ConfigError, match=var):
+            load_config(_env_without_legacy_llm(**{var: "bad\rvalue"}))
+        with pytest.raises(ConfigError, match=var):
+            load_config(_env_without_legacy_llm(**{var: "bad\x00value"}))
+
+
+@pytest.mark.parametrize("missing_var", LEGACY_LLM_VARS)
+@pytest.mark.parametrize("legacy_flag", [None, "true"])
+def test_legacy_llm_vars_still_required_when_legacy_workers_is_true_or_unset(
+        missing_var, legacy_flag):
+    env = dict(BASE_ENV)
+    del env[missing_var]
+    if legacy_flag is not None:
+        env["PAPRA_LEGACY_WORKERS"] = legacy_flag
+
+    with pytest.raises(ConfigError, match=missing_var):
+        load_config(env)
