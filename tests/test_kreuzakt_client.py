@@ -60,10 +60,6 @@ def make_client(responses):
         for fragment, (status, body) in responses:
             if fragment in str(request.url):
                 return httpx.Response(status, json=body)
-        if request.url.path == "/api/health":
-            return httpx.Response(200, json={
-                "status": "ok", "openai_base_url": "https://omlx.snowy-byzantine.ts.net/v1",
-                "ocr_base_url": "https://omlx.snowy-byzantine.ts.net/v1"})
         return httpx.Response(404, json={"error": "unhandled", "url": str(request.url)})
 
     return KreuzaktClient("http://kreuzakt:3000",
@@ -103,11 +99,10 @@ def queue_row(id, filename=UPLOAD_NAME, status="completed", document_id=1, error
 async def test_upload_returns_relative_path_and_sends_files_field():
     client, calls = make_client([("/api/upload", ok(load("kreuzakt_upload_response.json")))])
     assert await client.upload(UPLOAD_NAME, b"%PDF") == UPLOAD_NAME
-    assert calls[0][:2] == ("GET", "http://kreuzakt:3000/api/health")
-    assert calls[1][1].endswith("/api/upload")
-    upload_bodies = [body for method, _, body in calls if method == "POST"]
-    assert b'name="files"' in upload_bodies[0]        # the handler records request bodies
-    assert b'filename="' + UPLOAD_NAME.encode() + b'"' in upload_bodies[0]
+    assert len(calls) == 1
+    assert calls[0][0] == "POST" and calls[0][1].endswith("/api/upload")
+    assert b'name="files"' in calls[0][2]        # the handler records request bodies
+    assert b'filename="' + UPLOAD_NAME.encode() + b'"' in calls[0][2]
     await client.aclose()
 
 
@@ -606,8 +601,8 @@ async def test_retry_queue_keeps_the_upstream_400_verbatim():
         await client.retry_queue(31)
     assert excinfo.value.status == 400
     assert "Queue entry 31 is not in failed status" in str(excinfo.value)
-    assert calls[0][:2] == ("GET", "http://kreuzakt:3000/api/health")
-    assert calls[1][0] == "POST" and calls[1][1].endswith("/api/queue/31/retry")
+    assert len(calls) == 1
+    assert calls[0][0] == "POST" and calls[0][1].endswith("/api/queue/31/retry")
     await client.aclose()
 
 
@@ -759,22 +754,16 @@ def patched(body, **values):
 def text_client(body_text):
     """A client whose every 200 answers `body_text` — what an HTML proxy page looks like."""
     def handler(request):
-        if request.url.path == "/api/health":
-            from tests.test_outage_deferral import HEALTH
-            return httpx.Response(200, json=HEALTH)
         return httpx.Response(200, text=body_text,
                               headers={"content-type": "text/html"})
 
     return KreuzaktClient("http://kreuzakt:3000", transport=httpx.MockTransport(handler))
 
 
-def json_client(payload, *, approved_health=False):
+def json_client(payload):
     """A client that answers 200 with arbitrary JSON, for the bodies `make_client` cannot
     express because they are not objects."""
     def handler(request):
-        if approved_health and request.url.path == "/api/health":
-            from tests.test_outage_deferral import HEALTH
-            return httpx.Response(200, json=HEALTH)
         return httpx.Response(200, json=payload)
 
     return KreuzaktClient("http://kreuzakt:3000", transport=httpx.MockTransport(handler))
@@ -939,7 +928,7 @@ async def test_upload_rejects_an_html_proxy_page_as_a_typed_error():
 
 
 async def test_upload_rejects_a_json_array_where_an_object_is_expected():
-    client = json_client([], approved_health=True)
+    client = json_client([])
     with pytest.raises(KreuzaktError, match="expected a JSON object"):
         await client.upload(UPLOAD_NAME, b"%PDF")
     await client.aclose()
@@ -950,7 +939,7 @@ async def test_upload_rejects_a_file_entry_it_cannot_read_rather_than_raising_ty
     `["papra.pdf"]` or `[{}]` used to be a `TypeError`/`KeyError`."""
     for files in (["papra.pdf"], [{}], [{"relativePath": None}]):
         client = json_client({"files": files, "uploadedCount": 1,
-                              "failedCount": 0, "errors": []}, approved_health=True)
+                              "failedCount": 0, "errors": []})
         with pytest.raises(KreuzaktError, match="relativePath"):
             await client.upload(UPLOAD_NAME, b"%PDF")
         await client.aclose()

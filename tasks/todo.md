@@ -12,7 +12,7 @@ Every code slice follows `.pi/skills/papra-loop/SKILL.md`: test-first `worker`, 
 
 ## Active Work
 - [x] **10 (Streamlined — Q3c)**: Remove host-side Docker-socket `preflight.py` (and `docs/extraction-ownership.md` / `tests/test_preflight.py` / CLI wiring); verify `DOCUMENTS_CONTENT_EXTRACTION_ENABLED=false` via Compose and deployment runbook.
-- [ ] **12 (Streamlined — Q2b, Q9a)**: Remove per-upload `/api/health` refusal gate from `KreuzaktClient` while preserving 30 s outage-queue deferral for transport/5xx errors; make `PAPRA_APPROVED_MODEL_ORIGIN` env-configurable (Bifrost-ready, no hardcoded hostname) for startup `LLM_BASE_URL` validation and `model-preflight`.
+- [x] **12 (Streamlined — Q2b, Q9a)**: Remove per-upload `/api/health` refusal gate from `KreuzaktClient` while preserving 30 s outage-queue deferral for transport/5xx errors; make `PAPRA_APPROVED_MODEL_ORIGIN` env-configurable (Bifrost-ready, no hardcoded hostname) for startup `LLM_BASE_URL` validation and `model-preflight`.
 - [ ] **13–14**: Protect human-edited content via last-delivered fingerprint + explicit conflict tracking (`Keep Papra` / `Replace with Kreuzakt`); preserve existing titles (initial titles only for new docs; date/note/description automation disabled at launch).
 - [ ] **15–16 (Q5c)**: Hide trashed Papra documents immediately in MCP search/reads; delete Kreuzakt index entries immediately on confirmed permanent Papra deletion (never on failed/incomplete listings).
 - [ ] **17–19 (Q8a, Q10a)**: Make legacy `LLM_*` / `OCR_MODEL` / `TITLE_MODEL` env vars optional when `PAPRA_LEGACY_WORKERS=false`; drop write-only SQLite `RingBufferHandler` (use `docker logs`).

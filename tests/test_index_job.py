@@ -351,10 +351,7 @@ class FakeKreuzakt:
         route = request.url.path
         self.calls.append((request.method, route))
         if route == "/api/health":
-            # Explicit approved report for this in-memory positive server only.
-            return self._json({"status": "ok",
-                               "openai_base_url": "https://omlx.snowy-byzantine.ts.net/v1",
-                               "ocr_base_url": "https://omlx.snowy-byzantine.ts.net/v1"})
+            return self._json({"status": "ok"})
         if request.method == "GET" and route == "/api/queue":
             return self._queue(request)
         if request.method == "POST" and route == "/api/upload":
@@ -616,8 +613,8 @@ async def test_index_records_the_binding_and_writes_nothing_to_papra(store, job,
     assert fake_kz.upload_calls == [(index_upload_name(job), PDF_BYTES)]
     # Serial correlation (measured rule 1): mark, upload, correlate, in that order,
     # with one upload outstanding — not a batch that correlates afterwards.
-    assert fake_kz.calls[:5] == [
-        ("GET", "/api/queue"), ("GET", "/api/health"), ("POST", "/api/upload"),
+    assert fake_kz.calls[:4] == [
+        ("GET", "/api/queue"), ("POST", "/api/upload"),
         ("GET", "/api/queue"), ("GET", "/api/documents/7")]
     assert fake_kz.high_water_calls == [35]
 

@@ -21,6 +21,7 @@ class AppConfig:
     papra_api_key: str
     llm_base_url: str
     llm_api_key: str
+    approved_model_origin: str
     title_model: str
     ocr_model: str
     admin_password: str
@@ -451,18 +452,34 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
 
     allowed_senders = parse_allowlist(env.get("PAPRA_ALLOWED_SENDERS", ""))
 
-    from papra_suite.model_policy import validate_model_url
+    from papra_suite.model_policy import parse_approved_origin, validate_model_url
 
-    try:
-        llm_base_url = validate_model_url(env.get("LLM_BASE_URL", ""))
-    except ValueError:
-        raise ConfigError("LLM_BASE_URL: model_origin_unapproved") from None
+    raw_approved_origin = env.get("PAPRA_APPROVED_MODEL_ORIGIN", "")
+    if raw_approved_origin:
+        try:
+            approved_model_origin = parse_approved_origin(raw_approved_origin)
+        except ValueError:
+            raise ConfigError("PAPRA_APPROVED_MODEL_ORIGIN: model_origin_unapproved") from None
+    else:
+        approved_model_origin = ""
+
+    if approved_model_origin:
+        try:
+            llm_base_url = validate_model_url(
+                env.get("LLM_BASE_URL", ""), approved_origin=approved_model_origin
+            )
+        except ValueError:
+            raise ConfigError("LLM_BASE_URL: model_origin_unapproved") from None
+        _require_base_url({**env, "LLM_BASE_URL": llm_base_url}, "LLM_BASE_URL")
+    else:
+        llm_base_url = _require_base_url(env, "LLM_BASE_URL")
 
     return AppConfig(
         papra_base_url=_require_base_url(env, "PAPRA_BASE_URL"),
         papra_api_key=_require(env, "PAPRA_API_KEY"),
         llm_base_url=llm_base_url,
         llm_api_key=_require(env, "LLM_API_KEY"),
+        approved_model_origin=approved_model_origin,
         title_model=_require(env, "TITLE_MODEL"),
         ocr_model=_require(env, "OCR_MODEL"),
         admin_password=_require(env, "ADMIN_PASSWORD"),

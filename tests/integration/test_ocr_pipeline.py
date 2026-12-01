@@ -49,7 +49,7 @@ async def stack(tmp_path, papra_stack):
     store.close()
 
 
-async def test_ocr_and_title_end_to_end(stack, monkeypatch):
+async def test_ocr_and_title_end_to_end(stack):
     store, papra, org_id, config = stack
     pdf = make_german_pdf()
     document = await papra.create_document(org_id, "rechnung-42.pdf", pdf)
@@ -67,7 +67,6 @@ async def test_ocr_and_title_end_to_end(stack, monkeypatch):
         PAGE_ONE_MARKDOWN, PAGE_TWO_MARKDOWN, "Rechnung 42 – Bestellung",
     ])
     server.start()
-    monkeypatch.setattr("papra_suite.model_policy.APPROVED_MODEL_ORIGIN", server.url)
     ocr_llm = title_llm = None
     try:
         ocr_llm = LLMClient(server.url, "k", "ocr-model")

@@ -52,7 +52,8 @@ listener test imports directly because the SDK's client speaks it, not `httpx`).
 | Variable | Notes |
 |---|---|
 | `PAPRA_BASE_URL`, `PAPRA_API_KEY` | the Papra instance, e.g. `http://papra:1221` |
-| `LLM_BASE_URL`, `LLM_API_KEY` | OCR + titles: approved HTTPS root `https://omlx.snowy-byzantine.ts.net` only; no `/v1` path here |
+| `LLM_BASE_URL`, `LLM_API_KEY` | OCR + titles: OpenAI-compatible base URL root (no `/v1` path here); when `PAPRA_APPROVED_MODEL_ORIGIN` is set, must match that origin |
+| `PAPRA_APPROVED_MODEL_ORIGIN` | optional canonical `http(s)://host[:port]` model origin (e.g. `https://bifrost.example.ts.net` for Bifrost or any local/tailnet OpenAI-compatible router). When set, startup enforces `LLM_BASE_URL` against it and `papra-suite model-preflight` validates Kreuzakt's reported model origins against it; when unset, `model-preflight` fails closed with `approved_model_origin_missing` |
 | `TITLE_MODEL`, `OCR_MODEL` | model names on that endpoint |
 | `ADMIN_PASSWORD` | dashboard login |
 | `PAPRA_ALLOWED_SENDERS` | `me@example.com, family.example.com` — see below |
@@ -70,83 +71,65 @@ listener test imports directly because the SDK's client speaks it, not `httpx`).
 | `PAPRA_MCP_URL` | the public URL of the MCP listener, e.g. `https://papra-mcp.ts.net`; it is what the Host and Origin allow-lists are built from, so a listener that is enabled without it refuses to start |
 | `PAPRA_MCP_HOST`, `PAPRA_MCP_PORT` | the bind, defaulting to `127.0.0.1:8765`. Anything but loopback needs the `mcp_bind_nonloopback` setting as well — see "Publishing the index to an agent" |
 
-### Model endpoint policy and submission deferral (ROADMAP12a / small 12b)
+### Model endpoint policy and outage deferral
 
-**Approval provenance:** the user explicitly approved the exact origin verbatim
-`https://omlx.snowy-byzantine.ts.net` for both `LLM_BASE_URL` and `OMLX_BASE_URL`.
-This is not a generic “local”, private-network, loopback or Tailscale allowlist.
-There is no cloud fallback and no environment escape hatch for additional origins.
+Model origin enforcement is configured through `PAPRA_APPROVED_MODEL_ORIGIN`
+(there is no hardcoded hostname in source code), so the suite works cleanly with
+Bifrost or any local/tailnet OpenAI-compatible router:
 
 ```bash
-LLM_BASE_URL=https://omlx.snowy-byzantine.ts.net
-# Kreuzakt uses the SAME origin but needs the measured /v1 API prefix:
-OMLX_BASE_URL=https://omlx.snowy-byzantine.ts.net/v1
+PAPRA_APPROVED_MODEL_ORIGIN=https://bifrost.example.ts.net
+LLM_BASE_URL=https://bifrost.example.ts.net
+# Kreuzakt uses the same origin with its measured /v1 API prefix:
+OMLX_BASE_URL=https://bifrost.example.ts.net/v1
 PAPRA_KREUZAKT_URL=http://kreuzakt:3000
 python -m papra_suite model-preflight --json
 ```
 
-`load_config` and direct `LLMClient` construction both enforce the approved HTTPS
-origin (effective port 443; scheme/host case canonicalized). The suite requires a
-root base because it posts `/v1/chat/completions` itself. Userinfo, encoded hosts,
-query/fragment markers, non-root paths, backslashes and controls are rejected
-before network construction. Its HTTP client explicitly ignores ambient proxy /
-certificate environment settings, does not follow redirects even on the same
-host, and keeps TLS verification enabled. Retries use the same origin, never an
+When `PAPRA_APPROVED_MODEL_ORIGIN` is set, `load_config` and `LLMClient`
+(via `approved_origin`) enforce that exact canonical `http(s)://host[:port]`
+origin before any HTTP client is constructed (scheme/host case canonicalized;
+default port normalized). The suite requires a root base for `LLM_BASE_URL`
+because it posts `/v1/chat/completions` itself. Userinfo, percent-encoded
+hosts, query/fragment markers, non-root paths, backslashes and control
+characters are rejected before network construction. `LLMClient` explicitly
+ignores ambient proxy/certificate environment variables (`trust_env=False`),
+does not follow redirects (`follow_redirects=False`), and keeps TLS
+verification enabled (`verify=True`). Retries use the same origin, never an
 alternative provider. Papra/API origins are not model origins and are not
-restricted to this host.
+restricted by this variable.
 
-`model-preflight [--json]` validates config and performs only `GET /api/health`
-on configured Kreuzakt, without ambient proxies, redirects or authentication.
-It opens no state database, performs no migrations and sends no model/document
-payloads. Both reported `openai_base_url` and `ocr_base_url` must be nonempty
-strings on the approved origin; `/v1` is allowed here. Missing, unknown,
-unapproved or unavailable reporting exits **2** with fixed, credential-safe
-reasons. Only allowlisted facts are printed, never the health body or raw errors.
-Existing `check` / `check --json` remain their separate, offline contracts.
+`papra-suite model-preflight [--json]` is a read-only, point-in-time operator
+CLI check — `KreuzaktClient` does **not** gate every `upload` or `retry_queue`
+on `/api/health`. When `PAPRA_APPROVED_MODEL_ORIGIN` is unset, `model-preflight`
+fails closed with exit **2** and `approved_model_origin_missing` without making
+any HTTP call. When `PAPRA_APPROVED_MODEL_ORIGIN` is set, `model-preflight`
+performs only `GET /api/health` on the configured Kreuzakt (no ambient proxies,
+redirects or authentication; no state database opened or migrated; no
+model/document payloads sent) and verifies that both reported `openai_base_url`
+and `ocr_base_url` are nonempty strings on that origin (`/v1` allowed). Missing,
+unknown, unapproved or unavailable reporting exits **2** with fixed,
+credential-safe reasons. Only allowlisted facts are printed, never the health
+body or raw errors. Existing `check` / `check --json` remain separate offline
+contracts.
 
-The success scope is **`point_in_time_reported_configuration`**, not actual
-backend egress proof, model readiness or authentication proof. Kreuzakt is an
-external process: this suite's HTTP client cannot enforce its network behavior,
-provider fallback or embeddings egress (there is no in-repo embeddings path).
-The captured health fixture / Q0 contract reports the upstream baked-in cloud
-default `https://openrouter.ai/api/v1`; the measured `/v1` requirement is documented
-in [the cutover runbook](docs/superpowers/runbooks/2026-11-20-atlas-cutover.md).
-Repository Compose now requires nonempty explicit `OMLX_BASE_URL` instead of
-silently selecting an empty/default URL; run this preflight before submission.
-This source change does **not** reconfigure an existing shared scratch service.
-Keyless degraded extraction and endpoint privacy are distinct: no new API key
-requirement is introduced by this check, and an endpoint-policy PASS is not proof
-that configured model credentials work.
+The success scope of `model-preflight` is **`point_in_time_reported_configuration`**,
+not backend egress proof, model readiness or authentication proof. Kreuzakt is
+an external process: this suite's HTTP client cannot enforce its network
+behavior or provider fallback. The local scratch `docker-compose.test.yml`
+keeps `${OMLX_BASE_URL:-}` optional so local tests stay runnable without
+forcing a production URL; production compose files should set `OMLX_BASE_URL`
+explicitly and verify it with `model-preflight`.
 
-**12a code capability reviewed done; small 12b implemented, review pending / gates
-BLOCKED; overall 12 NOT DONE.** Existing backend configuration is an operational
-prerequisite: the suite does not reconfigure or create another stack to pass this gate.
-
-Every `KreuzaktClient.upload` and `retry_queue` first performs a fresh health GET
-through that same client, validating **both** reported model origins. There is no
-positive cache. Unknown, unavailable or unapproved reports raise a fixed typed
-refusal before the POST/document body. Read/list/search/delete calls are not gated;
-this does **not** claim search is model-free. A health snapshot can race a backend
-configuration change before POST; it cannot enforce external egress or fallback.
-
-The existing worker queue defers policy refusals and known transient client failures
-(LLM/Papra/Kreuzakt: no response, 429, 5xx; index timeout) for a **flat 30 seconds**
-without spending attempts. It keeps the same job, payload and content hash. Only the
-current running claim can transition back to pending; deadlines persist in SQLite
-across restart. `jobs --json` exposes the existing `error`, `next_attempt_at` and
-`attempts` fields; deferred pending rows still block `jobs --drain`. Explicit
-permanent errors, non-429 4xx and unknown/coding failures retain bounded failure
-handling. New deferrals store/log only fixed safe reason codes, not upstream text.
-
-A refused upload cannot cause a binding, delivery, empty-extraction success marker
-or Papra PATCH. First-sight ledger enrollment may already have occurred. Rebuild
-work can still be scheduled while submission is blocked; scheduling is not data
-deletion or successful extraction. Queued generic provider errors, empty-extraction
-policy and title fallback remain gaps: no parsing of upstream provider strings or
-new blanket `IndexFailed` classification is claimed. See
-[submission deferral evidence](tasks/submission-deferral-evidence.md) for gates.
-There is no secure-launch claim. 10's actual runtime extraction ownership proof
-remains **BLOCKED / unknown**; prior 11 review evidence and other blockers are unchanged.
+The worker queue defers known transient client failures (LLM/Papra/Kreuzakt
+transport errors, 429, 5xx; index timeout) for a **flat 30 seconds** without
+spending attempts. It keeps the same job, payload and content hash. Only the
+current running claim can transition back to pending; deadlines persist in
+SQLite across restart. `jobs --json` exposes the existing `error`,
+`next_attempt_at` and `attempts` fields; deferred pending rows still block
+`jobs --drain`. Explicit permanent errors, non-429 4xx and unknown/coding
+failures retain bounded failure handling. Deferrals store and log only fixed
+safe reason codes, not upstream text.
 
 Mailboxes (IMAP host, credentials, poll interval, delete-after-download) are
 stored in the database, not in the environment.
@@ -832,10 +815,10 @@ block the test compose uses, with the `ports:` key removed and nothing else chan
     platform: linux/amd64          # upstream publishes amd64 only; atlas is x86_64
     environment:
       DATA_DIR: /data
-      OCR_VLM_BASE_URL: "${OMLX_BASE_URL:?Set approved HTTPS model URL with /v1; run model-preflight}"
+      OCR_VLM_BASE_URL: "${OMLX_BASE_URL:?Set model router URL with /v1}"
       OCR_VLM_API_KEY: "${OMLX_API_KEY:-}"
       OCR_VLM_MODEL: "${OMLX_OCR_MODEL:-}"
-      OPENAI_BASE_URL: "${OMLX_BASE_URL:?Set approved HTTPS model URL with /v1; run model-preflight}"
+      OPENAI_BASE_URL: "${OMLX_BASE_URL:?Set model router URL with /v1}"
       OPENAI_API_KEY: "${OMLX_API_KEY:-}"
       METADATA_LLM_MODEL: "${OMLX_TEXT_MODEL:-}"
     volumes:
@@ -874,14 +857,14 @@ Three things this shape depends on, all of them cheap to get wrong:
   suite only. The test compose adds one thing the snippet above does not have —
   `127.0.0.1:12400` — solely because the test client is a host process; production has
   no listener, so its behaviour is the tested behaviour except for that socket.
-- **`OMLX_BASE_URL` must explicitly be `https://omlx.snowy-byzantine.ts.net/v1`**
-  (the exact user-approved origin). Both model URL substitutions refuse unset or
-  empty values. Verify container DNS/routing for this hostname; do not substitute
-  an unapproved IP or another tailnet host. Run `model-preflight` against the
-  configured Kreuzakt to check both reported origins. Model names/keys still need
-  service-specific operational verification: keyless degraded text-layer/filename
-  extraction is not model readiness, and the baked-in cloud origin is not private.
-  This check introduces no new API key requirement.
+- **`OMLX_BASE_URL` must point to your model router with `/v1`**
+  (e.g. `https://bifrost.example.ts.net/v1`). Both model URL substitutions in the
+  production snippet refuse unset or empty values so Kreuzakt cannot fall back to
+  an unintended upstream default. Set `PAPRA_APPROVED_MODEL_ORIGIN` to the same
+  origin (without `/v1`) and run `papra-suite model-preflight` against Kreuzakt
+  to check both reported origins. Model names/keys still need service-specific
+  operational verification: keyless degraded text-layer/filename extraction is
+  not model readiness, and this check introduces no new API key requirement.
 - **`kreuzakt-data` is disposable, by decision.** It holds Kreuzakt's copy of every
   original and its own queue; the documents and the index ledger live in Papra and in
   `state.db`. Losing the volume costs VLM minutes to rebuild, nothing else.

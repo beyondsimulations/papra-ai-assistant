@@ -590,7 +590,7 @@ async def test_serve_closes_remaining_clients_when_one_close_fails(
     llm_closes = []
 
     class RecordingLLM:
-        def __init__(self, base_url, api_key, model, timeout_s=300.0):
+        def __init__(self, base_url, api_key, model, timeout_s=300.0, approved_origin=None):
             pass
 
         async def aclose(self):

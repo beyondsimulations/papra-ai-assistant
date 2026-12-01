@@ -34,8 +34,10 @@ class LLMError(Exception):
 class LLMClient:
     def __init__(self, base_url: str, api_key: str, model: str, *,
                  timeout_s: float = 300.0, backoff_base_s: float = 0.5,
-                 transport: httpx.AsyncBaseTransport | None = None) -> None:
-        base_url = validate_model_url(base_url)
+                 transport: httpx.AsyncBaseTransport | None = None,
+                 approved_origin: str | None = None) -> None:
+        if approved_origin:
+            base_url = validate_model_url(base_url, approved_origin=approved_origin)
         self._model = model
         self._backoff_base_s = backoff_base_s
         self._client = httpx.AsyncClient(

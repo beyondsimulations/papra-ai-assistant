@@ -8,41 +8,27 @@ import pytest
 from papra_suite.kreuzakt_client import KreuzaktClient
 from papra_suite.store import Store
 
-APPROVED = 'https://omlx.snowy-byzantine.ts.net'
+APPROVED = 'https://bifrost.example.ts.net'
 HEALTH = {'status': 'ok', 'openai_base_url': APPROVED + '/v1',
           'ocr_base_url': APPROVED + '/v1'}
 
 
 @pytest.mark.parametrize('operation', ['upload', 'retry'])
-async def test_each_submission_checks_both_origins_fresh(operation):
-    from papra_suite.model_policy import ModelPolicyRefusal
-
+async def test_upload_and_retry_submit_directly_without_health_check(operation):
     calls = []
-    health = dict(HEALTH)
 
     def transport(request):
-        calls.append((request.method, request.url.path, request.content))
-        if request.url.path == '/api/health':
-            assert request.method == 'GET' and not request.content
-            assert 'authorization' not in request.headers
-            return httpx.Response(200, json=health)
+        calls.append((request.method, request.url.path))
+        assert request.url.path != '/api/health', 'submission must not gate on /api/health'
         return httpx.Response(200, json={'files': [{'relativePath': 'a.pdf'}]})
 
     async with KreuzaktClient('http://fake', transport=httpx.MockTransport(transport)) as client:
-        async def submit():
-            if operation == 'upload':
-                await client.upload('a.pdf', b'secret-document')
-            else:
-                await client.retry_queue(1)
-        await submit()
-        assert [method for method, _, _ in calls] == ['GET', 'POST']
-        for key in ('openai_base_url', 'ocr_base_url'):
-            health.update(HEALTH)
-            health[key] = 'https://secret-key@unsafe.invalid/v1'
-            with pytest.raises(ModelPolicyRefusal, match='reported_model_origin_unapproved'):
-                await submit()
-        assert [method for method, _, _ in calls] == ['GET', 'POST', 'GET', 'GET']
-        assert all(not body for method, _, body in calls if method == 'GET')
+        if operation == 'upload':
+            assert await client.upload('a.pdf', b'document-bytes') == 'a.pdf'
+            assert calls == [('POST', '/api/upload')]
+        else:
+            await client.retry_queue(1)
+            assert calls == [('POST', '/api/queue/1/retry')]
 
 
 @pytest.fixture
@@ -171,33 +157,6 @@ async def test_known_outages_defer_then_recover_same_job(store, source, status, 
     assert store.get_job(identity).attempts == 0
 
 
-@pytest.mark.parametrize('body,status', [({}, 200), ([], 200), ({'status': 'unknown'}, 200),
-                                       ({**HEALTH, 'ocr_base_url': None}, 200),
-                                       ({**HEALTH, 'ocr_base_url': ''}, 200),
-                                       ({'secret': 'key'}, 503), ({}, 307), ({}, None)])
-@pytest.mark.parametrize('operation', ['upload', 'retry'])
-async def test_unavailable_unknown_health_never_posts_or_reflects_secrets(body, status, operation):
-    from papra_suite.model_policy import ModelPolicyRefusal
-
-    calls = []
-
-    def transport(request):
-        calls.append(request)
-        assert request.method == 'GET' and request.url == 'http://fake/api/health'
-        if status is None:
-            raise httpx.ConnectError('secret-key', request=request)
-        return httpx.Response(status, json=body, headers={'Location': APPROVED + '/models'})
-
-    async with KreuzaktClient('http://fake', transport=httpx.MockTransport(transport)) as client:
-        with pytest.raises(ModelPolicyRefusal) as error:
-            if operation == 'upload':
-                await client.upload('secret-document.pdf', b'secret-bytes')
-            else:
-                await client.retry_queue(1)
-    assert len(calls) == 1 and not calls[0].content
-    assert 'secret' not in str(error.value)
-
-
 async def test_policy_outage_restart_same_job_and_safe_jobs_json(store, capsys):
     import json
     from types import SimpleNamespace
@@ -279,9 +238,8 @@ async def test_unknown_errors_still_spend_bounded_attempts(store, error):
     assert store.get_job(identity).status == 'failed'
 
 
-async def test_refused_real_index_handler_cannot_deliver_bind_or_mark_empty(store):
+async def test_transient_upload_outage_defers_and_cannot_deliver_bind_or_mark_empty(store):
     from papra_suite.indexing import run_index_job
-    from papra_suite.model_policy import ModelPolicyRefusal
     from tests.test_index_job import DOC_ID, HASH, ORG, FakePapra, make_job
 
     papra = FakePapra()
@@ -292,16 +250,19 @@ async def test_refused_real_index_handler_cannot_deliver_bind_or_mark_empty(stor
 
     def transport(request):
         calls.append((request.method, request.url.path))
-        assert request.method == 'GET'
         if request.url.path == '/api/queue':
             return httpx.Response(200, json={'entries': []})
-        assert request.url.path == '/api/health'
-        return httpx.Response(200, json={**HEALTH, 'openai_base_url': 'https://unsafe.invalid'})
+        assert request.method == 'POST' and request.url.path == '/api/upload'
+        return httpx.Response(503, json={'error': 'backend unavailable'})
 
     async with KreuzaktClient('http://fake', transport=httpx.MockTransport(transport)) as client:
-        with pytest.raises(ModelPolicyRefusal):
-            await run_index_job(client, store, job, papra=papra)
-    assert calls == [('GET', '/api/queue'), ('GET', '/api/health')]
+        async def run_job(claimed_job):
+            await run_index_job(client, store, claimed_job, papra=papra)
+
+        await run_one(store, run_job)
+    assert calls == [('GET', '/api/queue'), ('POST', '/api/upload')]
+    row = store.get_job(job.id)
+    assert row.status == 'pending' and row.attempts == 0 and row.error == 'index_unavailable'
     ref = store.ledger_get(ORG, DOC_ID)
     assert ref.file_hash == HASH  # First sight enrollment is legitimate.
     assert ref.kreuzakt_id is None and ref.delivered_sha is None
@@ -309,10 +270,10 @@ async def test_refused_real_index_handler_cannot_deliver_bind_or_mark_empty(stor
     assert papra.patch_calls == 0 and papra.patched == []
 
 
-async def test_historical_q0_health_is_a_negative_submission_report():
+async def test_historical_q0_health_is_refused_by_preflight_policy():
     import json
 
-    from papra_suite.model_policy import ModelPolicyRefusal
+    from papra_suite.model_policy import ModelPolicyRefusal, require_reported_model_policy
 
     captured = json.loads((Path(__file__).parent / 'fixtures' / 'kreuzakt_health.json').read_text())
     calls = []
@@ -323,7 +284,7 @@ async def test_historical_q0_health_is_a_negative_submission_report():
 
     async with KreuzaktClient('http://fake', transport=httpx.MockTransport(transport)) as client:
         with pytest.raises(ModelPolicyRefusal, match='reported_model_origin_unapproved'):
-            await client.upload('a.pdf', b'document')
+            await require_reported_model_policy(client, approved_origin=APPROVED)
     assert calls == ['GET']
 
 
@@ -376,10 +337,6 @@ async def test_successful_http_rejected_upload_spends_bounded_attempts(store, bo
         calls.append((request.method, request.url.path))
         if request.url.path == '/api/queue':
             return httpx.Response(200, json={'entries': []})
-        if request.url.path == '/api/health':
-            assert request.method == 'GET'
-            return httpx.Response(200, json=HEALTH)
-        assert calls[-2] == ('GET', '/api/health')
         assert request.method == 'POST' and request.url.path == '/api/upload'
         return httpx.Response(200, json=body)
 

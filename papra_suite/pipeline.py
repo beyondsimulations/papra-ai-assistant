@@ -449,11 +449,13 @@ async def serve(config, *, stop: asyncio.Event | None = None,
         built_clients.append(papra)
     if ocr_llm is None:
         ocr_llm = LLMClient(config.llm_base_url, config.llm_api_key,
-                            config.ocr_model, timeout_s=300.0)
+                            config.ocr_model, timeout_s=300.0,
+                            approved_origin=config.approved_model_origin or None)
         built_clients.append(ocr_llm)
     if title_llm is None:
         title_llm = LLMClient(config.llm_base_url, config.llm_api_key,
-                              config.title_model, timeout_s=300.0)
+                              config.title_model, timeout_s=300.0,
+                              approved_origin=config.approved_model_origin or None)
         built_clients.append(title_llm)
     if kreuzakt is None:
         kreuzakt = KreuzaktClient(config.kreuzakt_base_url)
