@@ -2079,3 +2079,107 @@ def test_protected_content_row_rejects_conflict_recording_and_is_excluded_from_l
             ("2026-12-01T10:00:00+00:00", "11" * 32, "22" * 32, "org-a", "doc-prot"),
         )
     assert store.ledger_list_content_conflicts() == []
+
+
+# -- permanent deletion (purge) and bound-reference queries --------------------
+
+
+def test_ledger_bound_refs_includes_live_and_trashed_of_current_generation(store):
+    """`ledger_bound_refs` counts both live and trashed-not-purged holders of a kreuzakt_id."""
+    store = two_refs(store)
+    store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-1")
+    refs = store.ledger_bound_refs([7], generation=1)
+    assert sorted((r.papra_org_id, r.papra_document_id) for r in refs) == [
+        ("org-a", "doc-1"), ("org-b", "doc-2"),
+    ]
+    assert store.ledger_bound_refs([7], generation=2) == []
+    assert store.ledger_bound_refs([], generation=1) == []
+
+
+def test_ledger_mark_purged_unbinds_and_counts_live_and_trashed_siblings(store):
+    """A purged reference unbinds itself and counts every other bound sibling (live or trashed)."""
+    store = two_refs(store)
+    # Put org-a/doc-1 in trash (keeps binding); org-b/doc-2 is permanently purged.
+    store.ledger_mark_deleted(papra_org_id="org-a", papra_document_id="doc-1")
+    trashed_ts = store.ledger_get("org-a", "doc-1").deleted_at
+
+    assert store.ledger_mark_purged(papra_org_id="org-b", papra_document_id="doc-2") == (7, 1, 1)
+    purged_b = store.ledger_get("org-b", "doc-2")
+    assert purged_b.deleted_at is not None
+    assert purged_b.kreuzakt_id is None and purged_b.delivered_generation is None
+
+    # Idempotent: calling again on the already-unbound row does not double-count.
+    assert store.ledger_mark_purged(papra_org_id="org-b", papra_document_id="doc-2") == (-1, -1, 1)
+
+    # Now purge trashed org-a/doc-1: preserves original deleted_at, unbinds, remaining == 0,
+    # and atomically queues upstream cleanup in the same transaction.
+    assert store.ledger_mark_purged(papra_org_id="org-a", papra_document_id="doc-1") == (7, 0, 1)
+    purged_a = store.ledger_get("org-a", "doc-1")
+    assert purged_a.deleted_at == trashed_ts
+    assert purged_a.kreuzakt_id is None and purged_a.delivered_generation is None
+    assert purged_a.cleanup_state == "pending"
+    assert purged_a.cleanup_kreuzakt_id == 7 and purged_a.cleanup_generation == 1
+    assert purged_a.cleanup_attempts == 0 and purged_a.cleanup_next_at is not None
+    assert store.ledger_bound_refs([7], generation=1) == []
+
+    # Restoring and rebinding a live row clears prior-lifecycle cleanup columns.
+    store.ledger_mark_restored(papra_org_id="org-a", papra_document_id="doc-1")
+    assert store.ledger_set_kreuzakt_id(papra_org_id="org-a", papra_document_id="doc-1",
+                                        kreuzakt_id=11, generation=1) is True
+    rebound = store.ledger_get("org-a", "doc-1")
+    assert rebound.cleanup_state == "none" and rebound.cleanup_kreuzakt_id is None
+    assert rebound.cleanup_generation is None and rebound.cleanup_next_at is None
+
+    # `already_gone=True` with matching id/generation closes atomically as `'done'`.
+    assert store.ledger_mark_purged(
+        papra_org_id="org-a", papra_document_id="doc-1",
+        already_gone=True, expected_kreuzakt_id=11, expected_generation=1,
+    ) == (11, 0, 1)
+    closed = store.ledger_get("org-a", "doc-1")
+    assert closed.cleanup_state == "done" and closed.cleanup_next_at is None
+    assert closed.cleanup_kreuzakt_id == 11 and closed.cleanup_generation == 1
+
+
+def test_ledger_mark_purged_refuses_stale_binding_and_holds_write_lock(store, tmp_path,
+                                                                       monkeypatch):
+    """A stale binding returns `(-1, -1, current)` untouched; the write lock covers the count."""
+    store = two_refs(store)
+    current = store.bump_generation()
+    assert store.ledger_mark_purged(papra_org_id="org-a", papra_document_id="doc-1") == (
+        -1, -1, current,
+    )
+    ref = store.ledger_get("org-a", "doc-1")
+    assert ref.deleted_at is not None
+    assert (ref.kreuzakt_id, ref.delivered_generation) == (7, current - 1)
+
+    # Rebind org-b/doc-2 under current generation and prove BEGIN IMMEDIATE holds the write lock.
+    store.ledger_set_kreuzakt_id(papra_org_id="org-b", papra_document_id="doc-2",
+                                 kreuzakt_id=9, generation=current)
+    other = Store(tmp_path / "state.db")
+    other._conn.execute("PRAGMA busy_timeout=50")
+    real_read = Store._read_generation
+    observed = []
+
+    def spy(self):
+        value = real_read(self)
+        try:
+            other._conn.execute("BEGIN IMMEDIATE")
+            other._conn.execute(
+                "UPDATE settings SET value = '99' WHERE key = ?",
+                (store_module.INDEX_GENERATION_KEY,),
+            )
+            other._conn.commit()
+            observed.append("second connection wrote during the count")
+        except sqlite3.OperationalError:
+            observed.append("refused")
+            other._conn.rollback()
+        return value
+
+    monkeypatch.setattr(Store, "_read_generation", spy)
+    try:
+        assert store.ledger_mark_purged(papra_org_id="org-b", papra_document_id="doc-2") == (
+            9, 0, current,
+        )
+        assert observed == ["refused"]
+    finally:
+        other.close()

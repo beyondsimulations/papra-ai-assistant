@@ -1998,7 +1998,17 @@ class Store:
                     return False
                 cursor = self._conn.execute(
                     "UPDATE index_ledger SET kreuzakt_id = ?, delivered_generation = ?,"
-                    " delivery_failures = 0, last_delivery_error_at = NULL"
+                    " delivery_failures = 0, last_delivery_error_at = NULL,"
+                    " cleanup_state = CASE WHEN deleted_at IS NULL THEN 'none'"
+                    " ELSE cleanup_state END,"
+                    " cleanup_kreuzakt_id = CASE WHEN deleted_at IS NULL THEN NULL"
+                    " ELSE cleanup_kreuzakt_id END,"
+                    " cleanup_generation = CASE WHEN deleted_at IS NULL THEN NULL"
+                    " ELSE cleanup_generation END,"
+                    " cleanup_attempts = CASE WHEN deleted_at IS NULL THEN 0"
+                    " ELSE cleanup_attempts END,"
+                    " cleanup_next_at = CASE WHEN deleted_at IS NULL THEN NULL"
+                    " ELSE cleanup_next_at END"
                     " WHERE papra_org_id = ? AND papra_document_id = ?",
                     (kreuzakt_id, generation, papra_org_id, papra_document_id),
                 )
@@ -2136,6 +2146,27 @@ class Store:
             rows = self._conn.execute(
                 "SELECT * FROM index_ledger WHERE kreuzakt_id IN (" + placeholders
                 + ") AND deleted_at IS NULL AND delivered_generation = ?"
+                " ORDER BY papra_org_id, papra_document_id",
+                (*ids, generation),
+            ).fetchall()
+        return [_row_to_ledger_ref(row) for row in rows]
+
+    def ledger_bound_refs(self, kreuzakt_ids, *, generation: int) -> list[LedgerRef]:
+        """All references of `generation` still holding these Kreuzakt ids, live or trashed.
+
+        Unlike `ledger_resolve` (the MCP authorization boundary, which hides trashed rows),
+        this read is the cleanup mutation gate: a document sitting in Papra's trash still holds
+        its `kreuzakt_id` so a restore stays intact, and must therefore protect that Kreuzakt
+        entry from deletion when a sibling bucket with identical bytes is permanently purged.
+        """
+        ids = list(kreuzakt_ids)
+        if not ids:
+            return []
+        placeholders = ", ".join("?" * len(ids))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM index_ledger WHERE kreuzakt_id IN (" + placeholders
+                + ") AND delivered_generation = ?"
                 " ORDER BY papra_org_id, papra_document_id",
                 (*ids, generation),
             ).fetchall()
@@ -2394,6 +2425,100 @@ class Store:
                 self._conn.rollback()
                 raise
         return (row["kreuzakt_id"], remaining, generation)
+
+    def ledger_mark_purged(
+        self, *, papra_org_id: str, papra_document_id: str,
+        due_at: str | None = None,
+        already_gone: bool = False,
+        expected_kreuzakt_id: int | None = None,
+        expected_generation: int | None = None,
+    ) -> tuple[int, int, int]:
+        """Mark one reference permanently purged (404), unbind it, and queue cleanup atomically.
+
+        In one `BEGIN IMMEDIATE` transaction — eliminating any crash or cancellation window
+        between unbinding `kreuzakt_id` and durably recording the cleanup intent:
+        * ensures `deleted_at` is set (preserving an earlier trash timestamp if already marked);
+        * if missing, unbound, or bound under a superseded generation, leaves any stale binding
+          untouched and returns `(-1, -1, generation)`;
+        * if bound under the current generation, unbinds THIS row (`kreuzakt_id = NULL`,
+          `delivered_generation = NULL`) and counts every other row still holding that
+          `kreuzakt_id` in the current generation — counting BOTH live rows and trashed-not-yet-
+          purged rows so a restorable sibling in Papra's trash keeps its index entry intact;
+        * when `remaining == 0`, atomically records the cleanup disposition in the same
+          transaction: `'done'` if `already_gone=True` and the binding still matches
+          `expected_kreuzakt_id`/`expected_generation`, or `'pending'` (with `cleanup_attempts=0`,
+          `cleanup_kreuzakt_id`, `cleanup_generation`, and `cleanup_next_at=due_at`) otherwise.
+        """
+        if due_at is not None:
+            _require_store_utc_iso(due_at, "due_at")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                generation = self._read_generation()
+                now = _now()
+                effective_due_at = now if due_at is None else due_at
+                row = self._conn.execute(
+                    "SELECT kreuzakt_id, delivered_generation FROM index_ledger"
+                    " WHERE papra_org_id = ? AND papra_document_id = ?",
+                    (papra_org_id, papra_document_id),
+                ).fetchone()
+                if row is None:
+                    self._conn.commit()
+                    return (-1, -1, generation)
+                if row["kreuzakt_id"] is None or row["delivered_generation"] != generation:
+                    self._conn.execute(
+                        "UPDATE index_ledger SET deleted_at = COALESCE(deleted_at, ?)"
+                        " WHERE papra_org_id = ? AND papra_document_id = ?",
+                        (now, papra_org_id, papra_document_id),
+                    )
+                    self._conn.commit()
+                    return (-1, -1, generation)
+                kreuzakt_id = int(row["kreuzakt_id"])
+                self._conn.execute(
+                    "UPDATE index_ledger SET deleted_at = COALESCE(deleted_at, ?),"
+                    " kreuzakt_id = NULL, delivered_generation = NULL"
+                    " WHERE papra_org_id = ? AND papra_document_id = ?",
+                    (now, papra_org_id, papra_document_id),
+                )
+                remaining = self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM index_ledger WHERE kreuzakt_id = ?"
+                    " AND delivered_generation = ?",
+                    (kreuzakt_id, generation),
+                ).fetchone()["n"]
+                if remaining == 0:
+                    probe_matches = (
+                        already_gone
+                        and (expected_kreuzakt_id is None
+                             or kreuzakt_id == expected_kreuzakt_id)
+                        and (expected_generation is None
+                             or generation == expected_generation)
+                    )
+                    if probe_matches:
+                        self._conn.execute(
+                            "UPDATE index_ledger SET cleanup_state = 'done',"
+                            " cleanup_kreuzakt_id = ?, cleanup_generation = ?,"
+                            " cleanup_attempts = 0, cleanup_next_at = NULL"
+                            " WHERE papra_org_id = ? AND papra_document_id = ?",
+                            (kreuzakt_id, generation, papra_org_id, papra_document_id),
+                        )
+                    else:
+                        self._conn.execute(
+                            "UPDATE index_ledger SET cleanup_state = 'pending',"
+                            " cleanup_kreuzakt_id = ?, cleanup_generation = ?,"
+                            " cleanup_attempts = 0, cleanup_next_at = ?"
+                            " WHERE papra_org_id = ? AND papra_document_id = ?",
+                            (kreuzakt_id, generation, effective_due_at,
+                             papra_org_id, papra_document_id),
+                        )
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+        logger.info(
+            "unbound kreuzakt=%s generation=%s references=1: papra purged %s/%s",
+            kreuzakt_id, generation, papra_org_id, papra_document_id,
+        )
+        return (kreuzakt_id, remaining, generation)
 
     def ledger_unbind(
         self, *, expected_kreuzakt_id: int, generation: int, reason: str,

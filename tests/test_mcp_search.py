@@ -240,6 +240,7 @@ class FakePapra:
         self.peak_concurrent = 0
         self.in_flight = 0
         self.raise_on_get = False
+        self.error_by_doc: dict[str, Exception] = {}
         self.delay_s = 0.0
         self.requested = []
 
@@ -266,6 +267,8 @@ class FakePapra:
                 await asyncio.sleep(self.delay_s)
             if self.raise_on_get:
                 raise KreuzaktError("papra refused the read")     # any failure: same handling
+            if document_id in self.error_by_doc:
+                raise self.error_by_doc[document_id]
             doc = self.by_org.get((org_id, document_id)) or self.documents.get(document_id)
             if doc is None or doc.get("organizationId") != org_id:
                 raise KreuzaktError(f"404 for {document_id}")
@@ -696,6 +699,60 @@ async def test_a_deleted_papra_document_is_dropped_and_counted(store):
     assert page.items == []
     assert stats_of(page).dropped_deleted == 1
     assert page.partial is False
+
+
+async def test_a_document_with_only_deleted_at_is_hidden_in_search_and_recent(store):
+    """`deletedAt` without `isDeleted` is still Papra's trash signal, hidden immediately."""
+    bind(store, ORG_A, "doc-1", 1)
+    papra = FakePapra({
+        "doc-1": papra_doc("doc-1", isDeleted=False, deletedAt="2026-11-17T10:00:00.000Z"),
+    })
+    index = ScriptedIndex(hits=[kz_row(1)], rows=[kz_document_row(1)])
+    reader = index.reader()
+
+    search_page = await search_documents(ctx(ORG_A), store, papra, reader, "rechnung")
+    assert search_page.items == []
+    assert stats_of(search_page).dropped_deleted == 1
+    assert stats_of(search_page).dropped_lookup_error == 0
+    assert search_page.partial is False
+
+    recent_page = await list_recent_documents(ctx(ORG_A), store, papra, reader, limit=10)
+    assert recent_page.items == []
+    assert stats_of(recent_page).dropped_deleted == 1
+    assert stats_of(recent_page).dropped_lookup_error == 0
+    assert recent_page.partial is False
+
+
+async def test_a_404_papra_document_is_dropped_as_deleted_while_5xx_is_lookup_error(store):
+    """A Papra 404 is permanent deletion (`dropped_deleted`), not an archive outage."""
+    from papra_suite.papra_client import PapraError
+
+    bind(store, ORG_A, "doc-gone", 1)
+    bind(store, ORG_A, "doc-err", 2)
+    papra = FakePapra()
+    papra.error_by_doc["doc-gone"] = PapraError("GET document failed: 404 not found", 404)
+    papra.error_by_doc["doc-err"] = PapraError("GET document failed: 503 unavailable", 503)
+
+    gone_only = ScriptedIndex(hits=[kz_row(1)], rows=[kz_document_row(1)])
+    reader = gone_only.reader()
+    search_page = await search_documents(ctx(ORG_A), store, papra, reader, "rechnung")
+    assert search_page.items == []
+    assert stats_of(search_page).dropped_deleted == 1
+    assert stats_of(search_page).dropped_lookup_error == 0
+    assert search_page.partial is False
+
+    recent_page = await list_recent_documents(ctx(ORG_A), store, papra, reader, limit=10)
+    assert recent_page.items == []
+    assert stats_of(recent_page).dropped_deleted == 1
+    assert stats_of(recent_page).dropped_lookup_error == 0
+    assert recent_page.partial is False
+
+    mixed = ScriptedIndex(hits=[kz_row(1), kz_row(2)])
+    mixed_page = await search_documents(ctx(ORG_A), store, papra, mixed.reader(), "rechnung")
+    assert mixed_page.items == []
+    assert stats_of(mixed_page).dropped_deleted == 1
+    assert stats_of(mixed_page).dropped_lookup_error == 1
+    assert mixed_page.partial is True
 
 
 async def test_a_papra_lookup_error_drops_the_item_and_is_counted(store):
@@ -1710,6 +1767,23 @@ async def test_a_papra_record_that_is_not_a_mapping_is_a_refusal_not_a_crash(sto
         await search_documents(ctx(scope_all=True), store, papra, index.reader(), "rechnung")
     assert "attribute" not in str(caught.value)
     assert "list" not in str(caught.value).replace("index_unavailable", "")
+
+
+async def test_a_malformed_none_papra_record_fails_closed_not_dropped_deleted(store):
+    """Finding #4: a malformed `None` body from `papra.get_document` must not be confused with
+    a 404 (`MISSING`) and silently counted as `dropped_deleted`; it fails closed as
+    `index_unavailable`.
+    """
+    own_corpus(store, 1)
+    index = ScriptedIndex(hits=[kz_row(1)])
+    papra = FakePapra({"doc-1": papra_doc("doc-1")})
+
+    async def returns_none(org_id, document_id):
+        return None
+
+    papra.get_document = returns_none
+    with pytest.raises(ToolError, match="index_unavailable"):
+        await search_documents(ctx(scope_all=True), store, papra, index.reader(), "rechnung")
 
 
 async def test_a_ledger_that_raises_from_the_resolve_is_a_refusal_too(store):

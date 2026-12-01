@@ -2368,143 +2368,116 @@ def _readmit_index_job(store: Store, ref: LedgerRef, *, reason: str) -> None:
                  "ingested_via": reason})
 
 
-async def _apply_mark(store: Store, kz, ref: LedgerRef) -> str:
-    """Mark one reference deleted, queue the upstream delete if nothing else needs it.
+async def _apply_mark(store: Store, kz, ref: LedgerRef, *, permanent: bool = False) -> str:
+    """Apply one confirmed Papra deletion: soft-trash (`permanent=False`) or permanent purge
+    (`permanent=True`, confirmed 404 / `GONE`).
 
-    Returns `queued` | `closed` | `shared` | `unbound` | `stale`, which is the same
-    distinction `DeletionResult` counts — with `shared` and `unbound` deliberately counted
-    nowhere, because "a sibling still needs this document" and "this was never indexed" are
-    both ordinary outcomes of an ordinary corpus, and a counter that includes them cannot be
-    the alarm the two real anomalies need.
+    Returns `trashed` | `queued` | `closed` | `shared` | `unbound` | `stale`.
 
-    The order is the point, and it is an order the store forces: `ledger_mark_deleted`
-    soft-deletes the row and counts the surviving references in one immediate transaction, so
-    the number below is the count *at the moment the row became deleted* rather than a number
-    read a statement earlier. It is also only the queue-side half of the guard — the cleanup
-    pass takes the count again before it destroys anything, because a queued intent is a claim
-    about the future and a reference that comes back between the two is right and the intent
-    is wrong.
-
-    Nothing is deleted here. The last reference's intent goes into `cleanup_state`, and
-    `run_cleanup` performs it, so a crash between the two leaves a debt the next process can
-    see.
+    * **While only in Papra's trash (`permanent=False`)**: `ledger_mark_deleted` stamps
+      `deleted_at` so MCP hides the reference immediately, WITHOUT unbinding `kreuzakt_id` and
+      WITHOUT queueing upstream Kreuzakt deletion (`cleanup_state` stays `'none'`). Restoring
+      from Papra's trash keeps the intact Kreuzakt binding without re-uploading, and a trashed
+      sibling with shared bytes continues to protect the shared Kreuzakt entry.
+    * **On confirmed permanent deletion (`permanent=True`)**: `ledger_mark_purged` atomically
+      sets `deleted_at` (if not already set), unbinds THIS reference under the current generation,
+      and counts every other reference in the current generation still holding that `kreuzakt_id`
+      (live AND trashed-not-yet-purged). Only when zero other references remain is upstream
+      Kreuzakt deletion queued immediately (`cleanup_state='pending'`, executed by `run_cleanup`).
     """
-    # The generation is whichever one the marking transaction counted against, taken from the
-    # same reply as the id. Deliberately not a generation this pass read at its start: a rebuild
-    # landing since then would leave an id from the live index stamped under an epoch that no
-    # longer exists, and the cleanup veto must refuse that forever — a delete owed and never
-    # performed, filed in a state that shows up in neither `cleanup_pending` nor
-    # `cleanup_failed`.
-    kreuzakt_id, remaining, marked_generation = store.ledger_mark_deleted(
-        papra_org_id=ref.papra_org_id, papra_document_id=ref.papra_document_id)
+    if not permanent:
+        kreuzakt_id, _remaining, _marked_generation = store.ledger_mark_deleted(
+            papra_org_id=ref.papra_org_id, papra_document_id=ref.papra_document_id)
+        if kreuzakt_id is None or kreuzakt_id <= 0:
+            live = store.ledger_get(ref.papra_org_id, ref.papra_document_id)
+            if live is None or live.kreuzakt_id is None:
+                logger.info(
+                    "marked papra=%s/%s trashed with no binding: never indexed, so nothing is "
+                    "owed upstream", ref.papra_org_id, ref.papra_document_id)
+                return "unbound"
+            if live.deleted_at is None:
+                return "stale"
+            logger.warning(
+                "marked papra=%s/%s trashed with a stale binding to a superseded generation: "
+                "nothing queued, because that integer names nothing we may destroy",
+                ref.papra_org_id, ref.papra_document_id)
+            return "stale"
+        logger.info(
+            "marked papra=%s/%s trashed; keeping kreuzakt=%s bound until permanent deletion",
+            ref.papra_org_id, ref.papra_document_id, kreuzakt_id)
+        return "trashed"
+
+    # Confirmed permanent deletion (404 / GONE): probe Kreuzakt BEFORE mutating the ledger so a
+    # crash or cancellation during the await leaves the binding intact for the next pass. Then
+    # atomically mark, unbind, count remaining live + trashed holders, and queue (or close) inside
+    # one BEGIN IMMEDIATE transaction.
+    current_generation = store.get_generation()
+    live_before = store.ledger_get(ref.papra_org_id, ref.papra_document_id)
+    expected_kreuzakt_id = (
+        live_before.kreuzakt_id
+        if (live_before is not None and live_before.kreuzakt_id is not None
+            and live_before.delivered_generation == current_generation)
+        else None
+    )
+    already_gone = False
+    if expected_kreuzakt_id is not None:
+        already_gone = (await _index_lacks_document(kz, expected_kreuzakt_id)) is True
+
+    kreuzakt_id, remaining, marked_generation = store.ledger_mark_purged(
+        papra_org_id=ref.papra_org_id,
+        papra_document_id=ref.papra_document_id,
+        due_at=_store_now(),
+        already_gone=already_gone,
+        expected_kreuzakt_id=expected_kreuzakt_id,
+        expected_generation=current_generation if expected_kreuzakt_id is not None else None,
+    )
     if kreuzakt_id is None or kreuzakt_id <= 0:
-        # The marking transaction looked at the row and saw nothing it would authorise a delete
-        # against. Three histories produce that answer, and `ref` — the snapshot this pass read
-        # before the confirmation GET — cannot tell them apart, because the row may have been
-        # bound or re-pointed in that window by a finishing index job. So the three cases are
-        # separated by what the transaction itself saw, read here as a fresh row, and never by the
-        # snapshot: taking the label from `ref` is what filed a bound row as never-indexed and
-        # skipped both the queue and the unbind, leaving Kreuzakt holding a deleted document that no
-        # counter reports.
         live = store.ledger_get(ref.papra_org_id, ref.papra_document_id)
         if live is None or live.kreuzakt_id is None:
-            # Never indexed, so nothing upstream was ever created for it. The mark is the whole
-            # story — and it is not an anomaly. A corpus with many never-indexed documents is
-            # backlog, not damage, and warning about each one would bury the case below, which is.
-            logger.info("marked papra=%s/%s deleted with no binding: never indexed, so nothing is "
+            logger.info("marked papra=%s/%s purged with no binding: never indexed, so nothing is "
                         "owed upstream", ref.papra_org_id, ref.papra_document_id)
             return "unbound"
-        # Bound, but not to anything this index still means — the row carries an id and the
-        # transaction refused to hand it back. Two histories reach it and they behave differently,
-        # so they are separated here rather than assumed to be one.
         if live.deleted_at is None:
-            # A binding this generation would still honour, landed in the window between this
-            # pass's read and the marking transaction. The transaction is the authority and it
-            # answered "nothing", so the row is decided by the generation it was marked against —
-            # exactly the case that generation belongs to, and `stale` is what `check` already
-            # counts for a binding that points at an index that has gone away.
             return "stale"
-        # Bound, but under an index that no longer exists: `mark_deleted` answered
-        # `(-1, -1, generation)` for a row that carries an id. The row still got its `deleted_at` —
-        # the reference is gone either way — it just queues nothing, because a stale integer names
-        # no document we may destroy, and the same number may belong to different content now.
-        # `ledger_unbind` still runs below, where its own generation fence decides the outcome: a
-        # binding from a destroyed index is already outside the fence, so this one stays as it was,
-        # and the tests that pin that fact are unchanged.
         logger.warning(
-            "marked papra=%s/%s deleted with a stale binding to a superseded generation: "
+            "marked papra=%s/%s purged with a stale binding to a superseded generation: "
             "nothing queued, because that integer names nothing we may destroy",
             ref.papra_org_id, ref.papra_document_id)
         return "stale"
-    outcome = "shared"
     if remaining == 0:
-        # The last live reference of the current generation. Ask the index whether the
-        # document is even still there before booking the debt: if it is gone, the intent
-        # would fail five times against a 404 and land in `failed`, which reads as an outage.
-        #
-        # Narrowed, not closed: this await is a window. A rebuild that lands while it is open
-        # queues an id read from the destroyed index, stamped with the generation this pass marked
-        # against, and `run_cleanup`'s own fence then refuses it and files the row as terminal
-        # `skipped`. That is the survivable end — nothing is destroyed, and `cleanup_skipped` counts
-        # it — so the fix for the remainder lives in the cleanup fence, not in moving this read.
-        gone = await _index_lacks_document(kz, kreuzakt_id)
-        store.ledger_queue_cleanup(papra_org_id=ref.papra_org_id,
-                                   papra_document_id=ref.papra_document_id,
-                                   due_at=_store_now(), kreuzakt_id=kreuzakt_id,
-                                   generation=marked_generation)
-        if gone is True:
-            store.ledger_cleanup_result(papra_org_id=ref.papra_org_id,
-                                        papra_document_id=ref.papra_document_id, ok=True)
-            outcome = "closed"
-        else:
-            outcome = "queued"
-    # Stop the dead reference occupying the id. Scoped to this row: a sibling in another
-    # bucket may still be live and still needs the binding, and clearing it would unfind a
-    # document nobody deleted.
-    store.ledger_unbind(
-        expected_kreuzakt_id=kreuzakt_id, generation=marked_generation,
-        reason=f"papra deleted {ref.papra_org_id}/{ref.papra_document_id}",
-        papra_org_id=ref.papra_org_id, papra_document_id=ref.papra_document_id)
-    return outcome
+        if (already_gone and kreuzakt_id == expected_kreuzakt_id
+                and marked_generation == current_generation):
+            return "closed"
+        return "queued"
+    return "shared"
 
 
 def _apply_restore(store: Store, ref: LedgerRef) -> None:
-    """Bring one reference back, and refuse to assume the index still holds it.
+    """Bring one reference back from Papra's trash.
 
-    `ledger_mark_restored` clears `deleted_at` and nothing else, which is correct as far as it
-    goes — a restore is not a human edit, so it sets no protection, and it leaves a queued
-    upstream delete for the cleanup pass to revalidate and skip rather than rewriting the
-    state machine from here. On its own it is not enough, for two reasons this pass has to
-    finish:
-
-    * **The binding cannot be trusted.** If the cleanup pass already deleted the document, the
-      row is bound to an id that answers 404, and — because the row is live again — it now
-      *resolves*, so every token that matches hands out a Kreuzakt document that does not
-      exist. That is worse than the row being missing, and it is the state Task 9 exists to
-      escape. Deciding per-row whether the upstream delete actually ran would mean reading
-      `cleanup_state` and trusting it to describe Kreuzakt; instead the binding is dropped
-      unconditionally and the work is re-admitted. The cost when the document survived is one
-      idempotent re-upload, because Kreuzakt deduplicates identical bytes; the cost when it
-      did not is a permanently broken hit.
-    * **Nothing will ask for the work again.** So the row is made eligible (unbound) and the
-      index job is re-admitted, reset if the queue had pinned it as spent.
-
-    A row that was bound under a superseded generation is unbound the same way: its binding is
-    already meaningless, and dropping it is what makes the row visible to this generation's
-    passes instead of invisible to all of them.
+    While a document is only in Papra's trash, its `kreuzakt_id` stays bound and no upstream
+    cleanup is queued (`cleanup_state == 'none'`). Restoring such a reference in the current
+    generation simply clears `deleted_at` and keeps the valid binding intact. If the binding is
+    missing, belongs to a superseded generation, or already entered the cleanup state machine
+    (`cleanup_state != 'none'`), the binding cannot be trusted: it is dropped and an index job
+    is re-admitted.
     """
     store.ledger_mark_restored(papra_org_id=ref.papra_org_id,
                                papra_document_id=ref.papra_document_id)
     after = store.ledger_get(ref.papra_org_id, ref.papra_document_id)
     if after is None:
         return
+    current = store.get_generation()
+    if (after.kreuzakt_id is not None
+            and after.delivered_generation == current
+            and after.cleanup_state == "none"):
+        return
     if after.kreuzakt_id is not None:
         store.ledger_unbind(
             expected_kreuzakt_id=after.kreuzakt_id,
             generation=after.delivered_generation if after.delivered_generation is not None
-            else store.get_generation(),
-            reason="restored in papra: the index entry cannot be assumed to have survived "
-                   "the trash",
+            else current,
+            reason="restored in papra: the index entry cannot be assumed to have survived",
             papra_org_id=after.papra_org_id, papra_document_id=after.papra_document_id)
     _readmit_index_job(store, after, reason="restored in papra")
 
@@ -2813,12 +2786,25 @@ async def reconcile_deletions(store: Store, papra, kz) -> DeletionResult:
             # read at all, including by the two brakes whose only defence is being loud.
             live = sum(1 for ref in refs if ref.deleted_at is None)
             debt = sum(1 for ref in refs if ref.cleanup_state in ("pending", "failed"))
-            if not live and not debt:
-                logger.info(
-                    "deletion pass skips org=%s: its listing is empty and the ledger owes it "
-                    "nothing (no live reference, no cleanup debt), which is what finished looks "
-                    "like rather than what a broken listing looks like", org_id)
-                continue
+            if not live:
+                current_generation = store.get_generation()
+                trashed_bound = [
+                    ref for ref in refs
+                    if ref.deleted_at is not None
+                    and ref.kreuzakt_id is not None
+                    and ref.delivered_generation == current_generation
+                    and ref.cleanup_state != "pending"
+                ]
+                if trashed_bound:
+                    for ref in trashed_bound:
+                        proposed.append((org_id, ref.papra_document_id))
+                    continue
+                if not debt:
+                    logger.info(
+                        "deletion pass skips org=%s: its listing is empty and the ledger owes it "
+                        "nothing (no live reference, no cleanup debt), which is what finished "
+                        "looks like rather than what a broken listing looks like", org_id)
+                    continue
             quarantined.append(org_id)
             logger.error(
                 "deletion pass quarantines org=%s: %s while %d live reference(s) and %d "
@@ -2834,6 +2820,7 @@ async def reconcile_deletions(store: Store, papra, kz) -> DeletionResult:
             store.set_setting(LAST_DELETION_PASS_SETTING,
                               f"aborted: {error.org_id} page {error.page}: {error.message}")
             return DeletionResult(aborted=True)
+        current_generation = store.get_generation()
         for ref in refs:
             deleted_there = listed.get(ref.papra_document_id)
             if ref.deleted_at is None and deleted_there is True:
@@ -2845,6 +2832,13 @@ async def reconcile_deletions(store: Store, papra, kz) -> DeletionResult:
                 proposed.append((org_id, ref.papra_document_id))
             elif ref.deleted_at is not None and deleted_there is False:
                 proposed.append((org_id, ref.papra_document_id))
+            elif (ref.deleted_at is not None and deleted_there is None
+                  and ref.kreuzakt_id is not None
+                  and ref.delivered_generation == current_generation
+                  and ref.cleanup_state != "pending"):
+                # Already trashed in ledger and still holding a live-generation Kreuzakt binding:
+                # re-check Papra so emptying Papra's trash transitions DELETED_THERE -> GONE.
+                proposed.append((org_id, ref.papra_document_id))
     # Reaching here means every bucket was walked to its end, the only event that earns the cadence
     # stamp: an aborted pass leaves it alone, so the next sweep may try at once rather than wait out
     # an interval on a walk that never happened.
@@ -2852,7 +2846,7 @@ async def reconcile_deletions(store: Store, papra, kz) -> DeletionResult:
     # Rewritten from what this walk actually saw, so the record cannot outlive its reason: a
     # bucket that lists something again is simply not in the set this pass writes.
     store.set_setting(DELETION_QUARANTINE_SETTING, ",".join(quarantined))
-    marks: list[LedgerRef] = []
+    marks: list[tuple[LedgerRef, str]] = []
     restores: list[LedgerRef] = []
     for org_id, document_id in _rotate(sorted(proposed), store):
         verdict = await _ask_papra(papra, org_id, document_id)
@@ -2861,9 +2855,14 @@ async def reconcile_deletions(store: Store, papra, kz) -> DeletionResult:
         ref = store.ledger_get(org_id, document_id)
         if ref is None:
             continue
-        if verdict in (DELETED_THERE, GONE):
+        if verdict is DELETED_THERE:
             if ref.deleted_at is None:
-                marks.append(ref)
+                marks.append((ref, DELETED_THERE))
+            continue
+        if verdict is GONE:
+            if (ref.deleted_at is None
+                    or (ref.kreuzakt_id is not None and ref.cleanup_state != "pending")):
+                marks.append((ref, GONE))
             continue
         if ref.deleted_at is not None:
             restores.append(ref)
@@ -2874,7 +2873,7 @@ async def reconcile_deletions(store: Store, papra, kz) -> DeletionResult:
             logger.warning(
                 "deletion candidate papra=%s/%s refused: the listing did not say deleted but "
                 "the detail read says live, so nothing was marked", org_id, document_id)
-    marks.sort(key=lambda ref: (ref.papra_org_id, ref.papra_document_id))
+    marks.sort(key=lambda item: (item[0].papra_org_id, item[0].papra_document_id))
     if len(marks) > MAX_DELETIONS_PER_PASS:
         # `capped` records the cap value, not the number held back: what an operator needs beside
         # "this pass marked 20" is the ceiling that decided it, and the remainder is already in
@@ -2885,7 +2884,7 @@ async def reconcile_deletions(store: Store, papra, kz) -> DeletionResult:
             "repeats without anyone deleting anything, suspect the listing",
             MAX_DELETIONS_PER_PASS, len(marks) - MAX_DELETIONS_PER_PASS)
         marks = marks[:MAX_DELETIONS_PER_PASS]
-    for position, ref in enumerate(marks):
+    for position, (ref, verdict) in enumerate(marks):
         if counted >= allowance:
             brake_tripped = True
             brake_held = len(marks) - position
@@ -2895,7 +2894,7 @@ async def reconcile_deletions(store: Store, papra, kz) -> DeletionResult:
                 "the queued deletes all go on — and the counter an operator clears is %s",
                 brake_held, len(marks), allowance, MARKS_ROLLING_SETTING)
             break
-        outcome = await _apply_mark(store, kz, ref)
+        outcome = await _apply_mark(store, kz, ref, permanent=(verdict is GONE))
         counts["refs_marked"] += 1
         counted += 1
         store.set_setting(MARKS_ROLLING_SETTING, f"{window_start}|{counted}")
@@ -3034,7 +3033,21 @@ async def run_cleanup(store: Store, papra, kz, *, now: str | None = None) -> Cle
                        "restore nobody has propagated, so nothing is owed upstream")
             deferred += 1
             continue
-        if verdict is None:
+        if verdict is DELETED_THERE:
+            if ref.kreuzakt_id is not None:
+                store.ledger_skip_cleanup(
+                    **where,
+                    reason="papra says this document is still in the trash, not permanently "
+                           "deleted: keeping the index entry intact until permanent deletion")
+            else:
+                logger.info(
+                    "cleanup deferred papra=%s/%s kreuzakt=%d: papra says this unbound document "
+                    "is still in the trash, keeping cleanup intent pending until permanent "
+                    "deletion",
+                    ref.papra_org_id, ref.papra_document_id, kreuzakt_id)
+            deferred += 1
+            continue
+        if verdict is not GONE:
             # The re-ask failing closed is the point: the row waits, unpaid and unspent, and
             # `_ask_papra` has already logged why. Deliberately not a pass-wide stop either — one
             # document whose detail will not load says nothing about the index's health.
@@ -3061,13 +3074,21 @@ async def run_cleanup(store: Store, papra, kz, *, now: str | None = None) -> Cle
                        f"id may name other content")
             deferred += 1
             continue
-        live = store.ledger_resolve([kreuzakt_id], generation=current)
-        if live:
+        holders = [
+            item for item in store.ledger_bound_refs([kreuzakt_id], generation=current)
+            if item.deleted_at is None
+            or (item.papra_org_id, item.papra_document_id)
+            != (ref.papra_org_id, ref.papra_document_id)
+        ]
+        if holders:
+            kind = ("a live reference still resolves"
+                    if any(item.deleted_at is None for item in holders)
+                    else "a trashed reference still holds")
             store.ledger_skip_cleanup(
                 **where,
-                reason=f"a live reference still resolves to kreuzakt={kreuzakt_id}: "
+                reason=f"{kind} to kreuzakt={kreuzakt_id}: "
                        + ", ".join(f"{item.papra_org_id}/{item.papra_document_id}"
-                                   for item in live))
+                                   for item in holders))
             deferred += 1
             continue
         try:

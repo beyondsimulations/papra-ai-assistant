@@ -170,6 +170,7 @@ class FakePapra:
         self.get_calls = 0
         self.requested = []
         self.raise_on_get = False
+        self.error_by_doc: dict[str, Exception] = {}
         self.error_prose = "SECRET-PAPRA-DETAIL connection reset by papra.internal"
         self.record = None
         self.delay_s = 0.0
@@ -185,6 +186,8 @@ class FakePapra:
             await asyncio.sleep(self.delay_s)
         if self.raise_on_get:
             raise KreuzaktError(self.error_prose)
+        if document_id in self.error_by_doc:
+            raise self.error_by_doc[document_id]
         if self.record is not None:
             # The one shape the containment tests needed: a "record" that is not a mapping at all.
             return self.record
@@ -566,6 +569,43 @@ async def test_deleted_in_papra_is_not_found_even_though_the_index_still_has_it(
     with pytest.raises(ToolError, match="not-found"):
         await open_document(ctx(scope_all=True), store, papra, "doc-1", papra_base_url=PAPRA_BASE)
     assert papra.get_calls == before + 1
+    assert index.calls == []
+
+
+async def test_deleted_at_only_in_papra_is_not_found_across_all_document_tools(store):
+    """`isDeleted=False` with `deletedAt` set hides the document immediately in all read tools."""
+    papra = corpus(store)
+    papra.documents["doc-1"]["isDeleted"] = False
+    papra.documents["doc-1"]["deletedAt"] = "2026-11-17T10:00:00.000Z"
+    index = ScriptedIndex()
+    for tool in (get_document, get_document_content):
+        with pytest.raises(ToolError, match="not-found"):
+            await tool(ctx(scope_all=True), store, papra, index.reader(), "doc-1")
+    with pytest.raises(ToolError, match="not-found"):
+        await open_document(ctx(scope_all=True), store, papra, "doc-1", papra_base_url=PAPRA_BASE)
+    assert index.calls == []
+
+
+async def test_404_in_papra_is_not_found_while_5xx_stays_index_unavailable(store):
+    """A 404 from Papra means permanently deleted (`not-found`), while 5xx stays an outage."""
+    from papra_suite.papra_client import PapraError
+
+    papra = corpus(store)
+    papra.error_by_doc["doc-1"] = PapraError("GET document failed: 404 not found", 404)
+    index = ScriptedIndex()
+    for tool in (get_document, get_document_content):
+        with pytest.raises(ToolError, match="not-found"):
+            await tool(ctx(scope_all=True), store, papra, index.reader(), "doc-1")
+    with pytest.raises(ToolError, match="not-found"):
+        await open_document(ctx(scope_all=True), store, papra, "doc-1", papra_base_url=PAPRA_BASE)
+    assert index.calls == []
+
+    papra.error_by_doc["doc-1"] = PapraError("GET document failed: 503 unavailable", 503)
+    for tool in (get_document, get_document_content):
+        with pytest.raises(ToolError, match="index_unavailable"):
+            await tool(ctx(scope_all=True), store, papra, index.reader(), "doc-1")
+    with pytest.raises(ToolError, match="index_unavailable"):
+        await open_document(ctx(scope_all=True), store, papra, "doc-1", papra_base_url=PAPRA_BASE)
     assert index.calls == []
 
 

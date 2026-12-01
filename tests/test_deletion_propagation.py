@@ -89,6 +89,7 @@ class FakePapra:
         self.endless = False                        # every page is a full page, forever
         self.conflicting_id: str | None = None      # one id, two answers, one walk
         self.stale_listing: set[str] = set()        # listed as trash, detail says live
+        self.omit_trashed_from_listing = False      # real Papra omits trashed docs from /documents
 
     def add(self, document_id: str, *, org: str = ORG, deleted: bool = False,
             **over) -> dict:
@@ -118,6 +119,8 @@ class FakePapra:
                     for n in range(page_size)]
             return rows, page_size * 1000
         rows = [doc for (org, _), doc in self.documents.items() if org == org_id]
+        if self.omit_trashed_from_listing:
+            rows = [doc for doc in rows if not indexing.papra_document_is_deleted(doc)]
         rows.sort(key=lambda doc: doc["id"])
         if self.conflicting_id is not None and page_index == 1:
             # The same document, answered differently, twice inside one walk: pages shift
@@ -316,6 +319,16 @@ def seed_reference(store, papra, *, org: str = ORG, document_id: str = DOC_ID,
     papra.add(document_id, org=org, deleted=deleted)
 
 
+def seed_purged(store, papra, *, org: str = ORG, document_id: str = DOC_ID,
+                file_hash: str = HASH, kreuzakt_id: int | None = None,
+                generation: int | None = None) -> None:
+    """One ledger reference whose Papra document was permanently purged (404),
+    with a live non-PDF keeper so the bucket listing stays non-empty."""
+    seed_ledger(store, org=org, document_id=document_id, file_hash=file_hash,
+                kreuzakt_id=kreuzakt_id, generation=generation)
+    papra.add(f"keeper-{org}", org=org, mimeType="image/png")
+
+
 def seed_deleted_in_papra(store, papra, *, count: int, kreuzakt_id_start: int = 100,
                           org: str = ORG) -> list[str]:
     """`count` documents Papra says are in the trash, each with its own index document."""
@@ -325,6 +338,18 @@ def seed_deleted_in_papra(store, papra, *, count: int, kreuzakt_id_start: int = 
         seed_reference(store, papra, org=org, document_id=document_id,
                        file_hash=f"{n:064x}", kreuzakt_id=kreuzakt_id_start + n,
                        deleted=True)
+        ids.append(document_id)
+    return ids
+
+
+def seed_purged_in_papra(store, papra, *, count: int, kreuzakt_id_start: int = 100,
+                         org: str = ORG) -> list[str]:
+    """`count` documents permanently purged from Papra (404), each with its own index document."""
+    ids = []
+    for n in range(count):
+        document_id = f"doc-{n:03d}"
+        seed_purged(store, papra, org=org, document_id=document_id,
+                    file_hash=f"{n:064x}", kreuzakt_id=kreuzakt_id_start + n)
         ids.append(document_id)
     return ids
 
@@ -425,8 +450,8 @@ async def test_shared_document_survives_one_reference_being_deleted(store, papra
 
 
 async def test_last_reference_deletion_is_queued_then_executed(store, papra, index):
-    """The intent is written to the ledger, and the cleanup pass is what destroys anything."""
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    """The intent is written to the ledger on permanent deletion, and cleanup executes it."""
+    seed_purged(store, papra, kreuzakt_id=7)
 
     result = await indexing.reconcile_deletions(store, papra, index)
     assert result.upstream_pending == 1
@@ -451,15 +476,12 @@ async def test_the_cleanup_counts_account_for_everything_drained(store, papra, i
     handle", and a pass that refused 40 of them is not a pass that did nothing. The identity
     is pinned so a later field cannot be smuggled in as a fourth meaning of `attempted`.
     """
-    seed_reference(store, papra, document_id="doc-1", kreuzakt_id=7, deleted=True)
-    seed_reference(store, papra, document_id="doc-2", file_hash="ab" * 32,
-                   kreuzakt_id=8, deleted=True)
-    seed_reference(store, papra, document_id="doc-3", file_hash="cd" * 32,
-                   kreuzakt_id=9, deleted=True)
+    seed_purged(store, papra, document_id="doc-1", kreuzakt_id=7)
+    seed_purged(store, papra, document_id="doc-2", file_hash="ab" * 32, kreuzakt_id=8)
+    seed_purged(store, papra, document_id="doc-3", file_hash="cd" * 32, kreuzakt_id=9)
     await indexing.reconcile_deletions(store, papra, index)
     index.fail_delete(8)
-    papra.documents[(ORG, "doc-3")]["isDeleted"] = False     # restored: nothing owed
-    papra.documents[(ORG, "doc-3")]["deletedAt"] = None
+    papra.add("doc-3")                                       # restored: nothing owed
     await indexing.reconcile_deletions(store, papra, index)   # the ledger learns about it
 
     cleanup = await indexing.run_cleanup(store, papra, index, now=due(store))
@@ -478,7 +500,7 @@ async def test_cleanup_refuses_a_queued_delete_once_a_reference_resolves_again(
     guard that holds when the queueing side is wrong, which is why it is tested separately
     from the queueing side: two guards, two tests, or one of them can rot unnoticed.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     assert store.ledger_get(ORG, DOC_ID).cleanup_state == "pending"
 
@@ -498,16 +520,16 @@ async def test_a_restore_during_the_outage_stops_the_queued_delete_from_firing(s
                                                                               index):
     """The queue's own vetoes read the ledger, and the ledger is the thing that was stale.
 
-    The sequence this exists for, with no brake or cadence involved: the document is trashed,
+    The sequence this exists for, with no brake or cadence involved: the document is purged,
     the reference is marked and the delete is queued; an index outage defers the delete; the
-    person restores the document in Papra; the index comes back. Every ledger-side veto still
+    document is live again in Papra; the index comes back. Every ledger-side veto still
     says "deleted" — only Papra knows otherwise, and until this round nothing on the execution
     path asked Papra. So the delete fires against a document the user kept, and its text leaves
     search until a restore pass unwinds it, up to a day later.
 
     One GET per queued delete closes it independently of any cadence or brake.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     assert store.ledger_get(ORG, DOC_ID).cleanup_state == "pending"
 
@@ -516,8 +538,7 @@ async def test_a_restore_during_the_outage_stops_the_queued_delete_from_firing(s
     assert (deferred.deleted, deferred.failed) == (0, 0)
     assert store.ledger_get(ORG, DOC_ID).cleanup_state == "pending"
 
-    papra.documents[(ORG, DOC_ID)]["isDeleted"] = False
-    papra.documents[(ORG, DOC_ID)]["deletedAt"] = None   # restored in Papra, during the outage
+    papra.add(DOC_ID)                               # live again in Papra, during the outage
     index.recover()                                 # ...and now the index is back
 
     cleanup = await indexing.run_cleanup(store, papra, index, now=due(store))
@@ -542,16 +563,17 @@ async def test_a_rebuild_while_we_are_asking_papra_stops_the_queued_delete(store
     Reproduced before the fix: `attempted=1, deleted=1`, `delete_document(7)` sent, while the store
     had already moved to generation 2.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     assert store.ledger_get(ORG, DOC_ID).cleanup_state == "pending"
 
     ask = papra.get_document
 
     async def get_then_rebuild(org_id, document_id):
-        result = await ask(org_id, document_id)
-        store.bump_generation()          # `papra-suite ledger --reindex-all` lands in this await
-        return result
+        try:
+            return await ask(org_id, document_id)
+        finally:
+            store.bump_generation()      # `papra-suite ledger --reindex-all` lands in this await
 
     monkeypatch.setattr(papra, "get_document", get_then_rebuild)
 
@@ -576,22 +598,21 @@ async def test_a_rebuild_between_marking_and_queueing_carries_the_generation_the
         stayed deleted *and* bound. Net effect: the text of a document the user deleted stayed
         searchable, and no counter showed it.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
-    papra_mark_deleted = papra.documents[(ORG, DOC_ID)]
-    assert papra_mark_deleted["isDeleted"] is True
+    seed_purged(store, papra, kreuzakt_id=7)
 
     ask = papra.get_document
     rebuilt = False
 
     async def get_then_rebuild(org_id, document_id):
         nonlocal rebuilt
-        result = await ask(org_id, document_id)
-        if not rebuilt:
-            rebuilt = True
-            store.bump_generation()
-            store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID,
-                                         kreuzakt_id=9, generation=store.get_generation())
-        return result
+        try:
+            return await ask(org_id, document_id)
+        finally:
+            if not rebuilt:
+                rebuilt = True
+                store.bump_generation()
+                store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID,
+                                             kreuzakt_id=9, generation=store.get_generation())
 
     monkeypatch.setattr(papra, "get_document", get_then_rebuild)
 
@@ -624,7 +645,7 @@ async def test_a_queued_delete_waits_when_papra_will_not_answer_about_the_docume
     the retry allowance on it would walk a corpus of queued deletes to `cleanup_state='failed'`
     through a Papra outage — the mistake this file already refuses twice elsewhere.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     papra.raise_on_get[DOC_ID] = PapraError("GET document failed: 500 upstream", 500)
 
@@ -642,14 +663,16 @@ async def test_the_upstream_delete_waits_for_the_last_reference_across_passes(
     """The shared case, taken to its end: the survivor keeps its text until it too goes."""
     seed_reference(store, papra, org=ORG, document_id="doc-1", kreuzakt_id=7)
     seed_reference(store, papra, org=OTHER_ORG, document_id="doc-2", kreuzakt_id=7)
-    papra.documents[(ORG, "doc-1")]["isDeleted"] = True
+    papra.add("keeper-a", org=ORG, mimeType="image/png")
+    papra.add("keeper-b", org=OTHER_ORG, mimeType="image/png")
+    papra.documents.pop((ORG, "doc-1"))
 
     await indexing.reconcile_deletions(store, papra, index)
     await indexing.run_cleanup(store, papra, index, now=due(store))
     assert index.deleted == []
     assert store.ledger_resolve([7], generation=store.get_generation())
 
-    papra.documents[(OTHER_ORG, "doc-2")]["isDeleted"] = True
+    papra.documents.pop((OTHER_ORG, "doc-2"))
     await indexing.reconcile_deletions(store, papra, index)
     await indexing.run_cleanup(store, papra, index, now=due(store))
 
@@ -702,22 +725,13 @@ async def test_no_queued_cleanup_ever_carries_a_nonpositive_kreuzakt_id(store, p
     """The guard as a hard assertion: whatever the pass decides, `-1` is never queued.
 
     Every mark in this run is one the queueing side must refuse (stale binding, no id), so
-    a guard that only happens to work fails here. Asserted on the store's own call, because
-    the hazard is the row the queue ends up holding, not the decision that wrote it.
+    a guard that only happens to work fails here. Asserted on the durable cleanup queue itself,
+    because the hazard is the row the queue ends up holding, not the decision that wrote it.
     """
-    queued: list[tuple] = []
-    original = store.ledger_queue_cleanup
-
-    def spy(**kwargs):
-        queued.append(kwargs)
-        return original(**kwargs)
-
-    store.ledger_queue_cleanup = spy
-    seed_reference(store, papra, document_id="doc-stale", kreuzakt_id=7, deleted=True)
-    seed_reference(store, papra, document_id="doc-unbound", file_hash="cd" * 32,
-                   kreuzakt_id=None, deleted=True)
-    seed_reference(store, papra, org=OTHER_ORG, document_id="doc-live",
-                   file_hash="ef" * 32, kreuzakt_id=9, deleted=True)
+    seed_purged(store, papra, document_id="doc-stale", kreuzakt_id=7)
+    seed_purged(store, papra, document_id="doc-unbound", file_hash="cd" * 32, kreuzakt_id=None)
+    seed_purged(store, papra, org=OTHER_ORG, document_id="doc-live",
+                file_hash="ef" * 32, kreuzakt_id=9)
     store.bump_generation()                    # doc-stale's binding is now meaningless
     # doc-live is rebound under the new index, so exactly one mark here carries a real id and
     # the pass has something to queue. The point is that the two which do not are refused, not
@@ -727,8 +741,11 @@ async def test_no_queued_cleanup_ever_carries_a_nonpositive_kreuzakt_id(store, p
 
     await indexing.reconcile_deletions(store, papra, index)
 
-    assert [call["kreuzakt_id"] for call in queued], "the guard needs a call to judge"
-    assert all(call["kreuzakt_id"] > 0 for call in queued), queued
+    queued = store.ledger_cleanup_due(now=due(store))
+    assert [ref.cleanup_kreuzakt_id for ref in queued] == [9], "the guard needs a row to judge"
+    assert all(ref.cleanup_kreuzakt_id > 0 for ref in queued), queued
+    assert store.ledger_get(ORG, "doc-stale").cleanup_state == "none"
+    assert store.ledger_get(ORG, "doc-unbound").cleanup_state == "none"
 
 
 # --- one-way propagation (Y3) -----------------------------------------------------
@@ -765,7 +782,7 @@ async def test_failed_upstream_delete_retries_from_the_ledger_after_restart(stor
     A delete that failed is not a delete that was abandoned. The second call below stands
     in for a new process — nothing was carried over but the row.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     index.fail_delete(7)
 
     await indexing.reconcile_deletions(store, papra, index)
@@ -785,7 +802,7 @@ async def test_failed_upstream_delete_retries_from_the_ledger_after_restart(stor
 
 async def test_cleanup_backs_off_by_the_attempt_number(store, papra, index):
     """`defer = CLEANUP_BACKOFF_S * attempts`, so a failing delete gets quieter, not louder."""
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     index.fail_delete(7)
     first = due(store)
@@ -805,7 +822,7 @@ async def test_cleanup_stops_erroring_after_five_attempts(store, papra, index, c
     operator has to hear once, because from that point only `papra-suite ledger --cleanup`
     will ever delete the document again.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     index.fail_delete(7)
     caplog.set_level(logging.WARNING, logger="papra_suite.store")
@@ -831,7 +848,7 @@ async def test_an_already_deleted_upstream_document_is_a_finished_delete(store, 
     it would land a perfectly clean ledger in `failed` and put an ERROR in the log that
     describes nothing.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     index.fail_delete(7, 404)
 
@@ -851,9 +868,8 @@ async def test_an_unreachable_index_does_not_spend_the_allowance(store, papra, i
     operator would come back to a debt that only a forced pass can retry. So the pass
     stops, records nothing, and says so at ERROR.
     """
-    seed_reference(store, papra, document_id="doc-1", kreuzakt_id=7, deleted=True)
-    seed_reference(store, papra, document_id="doc-2", file_hash="ab" * 32,
-                   kreuzakt_id=8, deleted=True)
+    seed_purged(store, papra, document_id="doc-1", kreuzakt_id=7)
+    seed_purged(store, papra, document_id="doc-2", file_hash="ab" * 32, kreuzakt_id=8)
     await indexing.reconcile_deletions(store, papra, index)
     index.make_unreachable()
     caplog.set_level(logging.ERROR, logger="papra_suite.indexing")
@@ -875,7 +891,7 @@ async def test_an_intent_for_an_already_destroyed_document_closes_rather_than_re
     alternative is a queued delete that fails five times against a 404 and lands in
     `failed`, which reads as an outage and is nothing of the sort.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     index.missing_document_ids = {7}
 
     result = await indexing.reconcile_deletions(store, papra, index)
@@ -893,7 +909,7 @@ async def test_cleanup_refuses_a_clock_that_is_not_the_stores_own_form(store, pa
     cleanup pass lets that refusal through instead of swallowing it into a pass that
     reported nothing and scheduled nothing.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     index.fail_delete(7)
 
@@ -1187,13 +1203,13 @@ async def test_deletion_pass_is_capped_per_pass(store, papra, index, caplog):
 
 async def test_the_cap_bounds_the_upstream_deletes_it_queues(store, papra, index):
     """The cap is on deletions, so the durable queue cannot be filled past it either."""
-    seed_deleted_in_papra(store, papra, count=MAX_DELETIONS_PER_PASS + 5)
+    seed_purged_in_papra(store, papra, count=MAX_DELETIONS_PER_PASS + 5)
 
     result = await indexing.reconcile_deletions(store, papra, index)
     await indexing.run_cleanup(store, papra, index, now=due(store))
 
-    assert result.upstream_deleted + result.upstream_pending <= MAX_DELETIONS_PER_PASS
-    assert len(index.deleted) <= MAX_DELETIONS_PER_PASS
+    assert result.upstream_deleted + result.upstream_pending == MAX_DELETIONS_PER_PASS
+    assert len(index.deleted) == MAX_DELETIONS_PER_PASS
 
 
 # --- restore (Y6, Y7, Y9) ---------------------------------------------------------
@@ -1201,13 +1217,12 @@ async def test_the_cap_bounds_the_upstream_deletes_it_queues(store, papra, index
 async def test_a_restore_clears_the_flag_and_cancels_the_queued_delete(store, papra, index,
                                                                       caplog):
     """A durable intent must not outlive the reason for it."""
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     await indexing.run_cleanup(store, papra, index, now=due(store))
     assert index.deleted == [7]
 
-    papra.documents[(ORG, DOC_ID)]["isDeleted"] = False
-    papra.documents[(ORG, DOC_ID)]["deletedAt"] = None
+    papra.add(DOC_ID)
     result = await indexing.reconcile_deletions(store, papra, index)
 
     assert result.restored == 1
@@ -1219,12 +1234,11 @@ async def test_a_restore_clears_the_flag_and_cancels_the_queued_delete(store, pa
 
 async def test_a_restore_cancels_a_pending_delete_without_deleting(store, papra, index):
     """Restored before the cleanup ran: the intent is skipped, and nothing is destroyed."""
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     assert store.ledger_get(ORG, DOC_ID).cleanup_state == "pending"
 
-    papra.documents[(ORG, DOC_ID)]["isDeleted"] = False
-    papra.documents[(ORG, DOC_ID)]["deletedAt"] = None
+    papra.add(DOC_ID)
     await indexing.reconcile_deletions(store, papra, index)
     cleanup = await indexing.run_cleanup(store, papra, index, now=due(store))
 
@@ -1247,7 +1261,7 @@ async def test_a_restore_requeues_work_past_a_permanently_failed_index_job(store
     row is left alone as the record of what already went wrong. What the test demands has
     not changed — a restore must leave claimable work behind — only which row carries it.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     await indexing.run_cleanup(store, papra, index, now=due(store))
     spent_id = store.enqueue_job(kind="index", papra_org_id=ORG, document_id=DOC_ID,
@@ -1255,8 +1269,7 @@ async def test_a_restore_requeues_work_past_a_permanently_failed_index_job(store
     store.mark_job_failed(spent_id, "document deleted in papra", max_attempts=1)
     assert store.get_job(spent_id).status == "failed"
 
-    papra.documents[(ORG, DOC_ID)]["isDeleted"] = False
-    papra.documents[(ORG, DOC_ID)]["deletedAt"] = None
+    papra.add(DOC_ID)
     await indexing.reconcile_deletions(store, papra, index)
 
     claimed = store.claim_next_job("index")
@@ -1269,12 +1282,11 @@ async def test_a_restore_requeues_work_past_a_permanently_failed_index_job(store
 
 async def test_a_restore_creates_the_index_job_when_none_exists(store, papra, index):
     """The other half: a document restored after its job was long since reaped."""
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     await indexing.run_cleanup(store, papra, index, now=due(store))
 
-    papra.documents[(ORG, DOC_ID)]["isDeleted"] = False
-    papra.documents[(ORG, DOC_ID)]["deletedAt"] = None
+    papra.add(DOC_ID)
     await indexing.reconcile_deletions(store, papra, index)
 
     claimed = store.claim_next_job("index")
@@ -1289,13 +1301,12 @@ async def test_a_restore_after_the_upstream_delete_unbinds_the_dead_binding(stor
     Left bound, the row resolves for every token and hands out a Kreuzakt id that answers
     404 — a search hit that resolves to nothing, which is worse than not being found.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     await indexing.run_cleanup(store, papra, index, now=due(store))
     assert store.ledger_get(ORG, DOC_ID).cleanup_state == "done"
 
-    papra.documents[(ORG, DOC_ID)]["isDeleted"] = False
-    papra.documents[(ORG, DOC_ID)]["deletedAt"] = None
+    papra.add(DOC_ID)
     await indexing.reconcile_deletions(store, papra, index)
 
     ref = store.ledger_get(ORG, DOC_ID)
@@ -1492,10 +1503,8 @@ async def test_the_liveness_probe_pages_the_ledger_and_reads_every_binding_of_th
 
 async def test_sweep_reports_the_deletion_and_cleanup_counts(store, papra, index):
     """The counts reach `SweepResult` and the pass log line, and the debt is executed."""
-    seed_reference(store, papra, document_id="doc-1", file_hash=HASH, kreuzakt_id=7,
-                   deleted=True)
-    seed_reference(store, papra, document_id="doc-2", file_hash="ab" * 32, kreuzakt_id=8,
-                   deleted=True)
+    seed_purged(store, papra, document_id="doc-1", file_hash=HASH, kreuzakt_id=7)
+    seed_purged(store, papra, document_id="doc-2", file_hash="ab" * 32, kreuzakt_id=8)
     first = await indexing.reconcile_deletions(store, papra, index)
     assert (first.refs_marked, first.upstream_pending) == (2, 2)
     index.fail_delete(8)                             # one of the two is a broken index
@@ -1582,7 +1591,7 @@ async def test_cleanup_never_deletes_a_reused_integer_after_a_rebuild(store, pap
     nobody meant to destroy, and the delete is irreversible. The generation stored beside the id
     is what makes those two cases distinguishable at all.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
     await indexing.reconcile_deletions(store, papra, index)
     assert store.ledger_get(ORG, DOC_ID).cleanup_state == "pending"
 
@@ -1798,14 +1807,14 @@ async def test_a_bucket_that_is_emptied_and_cleaned_is_not_quarantined_forever(s
     So the empty-listing verdict is judged against the work here: a live reference, or cleanup
     debt still owed. Neither means nothing to read absence out of, and nothing to say.
     """
-    seed_reference(store, papra, org=OTHER_ORG, document_id="doc-last", file_hash="ef" * 32,
-                   kreuzakt_id=9, deleted=True)
+    seed_purged(store, papra, org=OTHER_ORG, document_id="doc-last", file_hash="ef" * 32,
+                kreuzakt_id=9)
     await indexing.reconcile_deletions(store, papra, index)
     cleanup = await indexing.run_cleanup(store, papra, index, now=due(store))
     assert (cleanup.deleted, index.deleted) == (1, [9])
     assert store.ledger_get(OTHER_ORG, "doc-last").cleanup_state == "done"
 
-    del papra.documents[(OTHER_ORG, "doc-last")]     # Papra purges it: the bucket is now empty
+    papra.documents.clear()                          # the bucket is now completely empty
     caplog.set_level(logging.ERROR, logger="papra_suite.indexing")
 
     for _ in range(2):                               # "forever" is the thing under test
@@ -1823,32 +1832,24 @@ async def test_two_references_to_one_document_vanishing_in_one_pass_queue_one_de
     """The dangerous case in a single pass, which is the case the count is taken for.
 
     Two buckets holding identical bytes share one index document, and nothing says the two
-    references have to reach the trash in different passes — a user emptying two buckets, or one
-    bucket and one mail rule, produce exactly this. Both rows go soft-deleted in one walk, one
+    references have to be purged in different passes — a user emptying two buckets, or one
+    bucket and one mail rule, produce exactly this. Both rows go purged in one walk, one
     after the other, so the second marking statement must count what the first already wrote:
-    the count lives inside the same transaction as the soft-delete precisely so that the pair
+    the count lives inside the same transaction as the unbind precisely so that the pair
     cannot both read "one left" and both decide the document is still wanted.
 
     Getting that wrong in the permissive direction destroys a document the user kept; getting it
     wrong the other way leaks the index entry forever. So both halves are asserted here, plus the
     single upstream delete this pass is allowed to authorise.
     """
-    queued: list[dict] = []
-    original = store.ledger_queue_cleanup
-
-    def spy(**kwargs):
-        queued.append(kwargs)
-        return original(**kwargs)
-
-    store.ledger_queue_cleanup = spy
-    seed_reference(store, papra, org=ORG, document_id="doc-1", kreuzakt_id=7, deleted=True)
-    seed_reference(store, papra, org=OTHER_ORG, document_id="doc-2",
-                   file_hash=HASH, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, org=ORG, document_id="doc-1", kreuzakt_id=7)
+    seed_purged(store, papra, org=OTHER_ORG, document_id="doc-2", file_hash=HASH, kreuzakt_id=7)
 
     result = await indexing.reconcile_deletions(store, papra, index)
 
     assert (result.refs_marked, result.upstream_pending) == (2, 1)
-    assert [call["kreuzakt_id"] for call in queued] == [7], \
+    queued = store.ledger_cleanup_due(now=due(store))
+    assert [ref.cleanup_kreuzakt_id for ref in queued] == [7], \
         "one shared document is one queued delete, whichever order the rows were marked in"
     assert store.ledger_get(ORG, "doc-1").cleanup_state == "none", \
         "the first reference gone still left a live one"
@@ -1871,8 +1872,8 @@ async def test_an_orphan_buckets_index_entry_is_still_reclaimed(store, papra, in
     """
     orphan = "org-removed-from-orgs"
     assert [org.papra_org_id for org in store.list_orgs()] == [ORG]
-    seed_reference(store, papra, org=orphan, document_id="doc-orphan", file_hash="ab" * 32,
-                   kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, org=orphan, document_id="doc-orphan", file_hash="ab" * 32,
+                kreuzakt_id=7)
 
     result = await indexing.reconcile_deletions(store, papra, index)
     cleanup = await indexing.run_cleanup(store, papra, index, now=due(store))
@@ -1899,7 +1900,7 @@ async def test_a_reference_bound_inside_the_delete_window_is_unbound_and_readmit
     So the pass names the rows it is about to clear and re-admits the live ones, exactly as the
     liveness probe already does.
     """
-    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    seed_purged(store, papra, kreuzakt_id=7)
 
     class BindsOnDelete(FakeIndex):
         """The index worker, finishing its own write inside the delete's await window."""
@@ -2119,15 +2120,13 @@ async def test_the_marks_brake_is_announced_as_a_brake_and_still_lets_the_probe_
     sat inside the pass, so it froze with everything else while `run_cleanup` carried on.
     """
     monkeypatch.setattr(indexing, "_marks_rolling_floor", lambda: 1)
-    # Both rows carry the hash the fake actually serves: `ledger_upsert_reference` clears a binding
-    # whose bytes changed, and the sweep's own pass re-upserts every document it lists.
-    seed_reference(store, papra, document_id="doc-gone", kreuzakt_id=1, deleted=True)
+    seed_purged(store, papra, document_id="doc-gone", kreuzakt_id=1)
     first = await sweep_once(store, papra, kreuzakt=index)
     assert (first.deletions_marked, first.cleanup_deleted) == (1, 1)
 
     # The window is spent, and a second document goes the same way. Its index entry has already
     # died on its own: the state the probe exists to notice and repair.
-    seed_reference(store, papra, document_id="doc-next", kreuzakt_id=2, deleted=True)
+    seed_purged(store, papra, document_id="doc-next", kreuzakt_id=2)
     index.missing_document_ids = {2}
     store.set_setting(indexing.LIVENESS_PROBE_STAMP_SETTING, "")   # the long clock rolls over
     caplog.set_level(logging.ERROR, logger="papra_suite.pipeline")
@@ -2215,7 +2214,7 @@ async def test_the_probe_no_longer_runs_ahead_of_the_queued_deletes(store, papra
     that gained nothing by going first, since all the probe does is unbind rows whose document is
     already gone.
     """
-    seed_reference(store, papra, document_id="doc-gone", kreuzakt_id=1, deleted=True)
+    seed_ledger(store, document_id="doc-gone", kreuzakt_id=1)   # permanently purged (404)
     seed_reference(store, papra, document_id="doc-live", kreuzakt_id=2)
     index.missing_document_ids = {2}                 # our side forgot it; Papra did not
 
@@ -2234,30 +2233,19 @@ async def test_a_binding_landed_after_the_read_is_still_a_delete_not_an_unbound(
         store, papra, index, monkeypatch):
     """The row is decided by what the marking transaction saw, never by this pass's snapshot.
 
-    `_apply_mark` branches on `ref.kreuzakt_id is None` — the `LedgerRef` read at the top of the
-    loop — and returns before `ledger_unbind` on that path. `ledger_mark_deleted` was changed to
-    answer `(id, remaining, generation)` from inside `BEGIN IMMEDIATE` precisely so the caller would
-    not have to trust its own arithmetic, and the snapshot is the same mistake one level up.
-
-    Reproduced with a wedge rather than described: a binding lands between the read and the mark,
-    which is what a finishing index job does to a document the user had already trashed. The
-    snapshot says unbound, the live row says bound to a document that exists.
-
-    The disposition is the assertion, not the label. Before the fix the pass returns `unbound`,
-    skips the queue AND skips the unbind, and the run below performs no delete: Kreuzakt keeps the
-    text of a document the user deleted, while `cleanup_state='none'` and `deleted_at` set put the
-    row outside `ledger_needs_index`, `ledger_cleanup_due` and `ledger_resolve`, so no counter on
-    any command reads it.
+    `_apply_mark` branches on what the store transaction saw rather than on `ref` read earlier.
+    Reproduced with a wedge: a binding lands between the read and the purge transaction, which is
+    what a finishing index job does to a document the user permanently deleted.
     """
-    seed_reference(store, papra, kreuzakt_id=None, deleted=True)
-    original_mark = store.ledger_mark_deleted
+    seed_purged(store, papra, kreuzakt_id=None)
+    original_mark = store.ledger_mark_purged
 
     def bind_then_mark(**kwargs):
         store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID,
                                      kreuzakt_id=7, generation=store.get_generation())
         return original_mark(**kwargs)
 
-    monkeypatch.setattr(store, "ledger_mark_deleted", bind_then_mark)
+    monkeypatch.setattr(store, "ledger_mark_purged", bind_then_mark)
 
     result = await indexing.reconcile_deletions(store, papra, index)
 
@@ -2267,7 +2255,7 @@ async def test_a_binding_landed_after_the_read_is_still_a_delete_not_an_unbound(
     cleanup = await indexing.run_cleanup(store, papra, index, now=due(store))
 
     assert (cleanup.deleted, index.deleted) == (1, [7]), \
-        "the delete was never performed: the trashed document is still searchable"
+        "the delete was never performed: the purged document is still searchable"
     assert store.ledger_get(ORG, DOC_ID).cleanup_state == "done", \
         "the debt settled without the upstream delete being performed"
     assert store.ledger_resolve([7], generation=store.get_generation()) == []
@@ -2285,8 +2273,8 @@ async def test_a_reference_that_only_looks_bound_still_queues_no_delete(store, p
     With the fix's forward read removed this fails in the dangerous direction: `cleanup` performs
     the delete, and `index.deleted == [7]` is a real destroy of a live document.
     """
-    seed_reference(store, papra, kreuzakt_id=None, deleted=True)
-    original_mark = store.ledger_mark_deleted
+    seed_purged(store, papra, kreuzakt_id=None)
+    original_mark = store.ledger_mark_purged
 
     def bind_stale_then_mark(**kwargs):
         # Bound to an id the current index no longer means, then marked. `bump_generation` is what
@@ -2297,7 +2285,7 @@ async def test_a_reference_that_only_looks_bound_still_queues_no_delete(store, p
                                      kreuzakt_id=7, generation=store.get_generation() - 1)
         return original_mark(**kwargs)
 
-    monkeypatch.setattr(store, "ledger_mark_deleted", bind_stale_then_mark)
+    monkeypatch.setattr(store, "ledger_mark_purged", bind_stale_then_mark)
 
     result = await indexing.reconcile_deletions(store, papra, index)
 
@@ -2309,3 +2297,368 @@ async def test_a_reference_that_only_looks_bound_still_queues_no_delete(store, p
         "a superseded integer was used to delete whatever now holds that id"
     assert store.ledger_get(ORG, DOC_ID).cleanup_state == "none", \
         "a stale binding must not reach the durable queue"
+
+
+# --- Slice 16: trash vs confirmed permanent deletion (GONE = 404) -----------------
+
+
+async def test_trashed_document_keeps_kreuzakt_entry_intact_and_queues_nothing(store, papra,
+                                                                               index):
+    """Papra's trash (`DELETED_THERE`) hides the ledger row without touching Kreuzakt."""
+    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+
+    result = await indexing.reconcile_deletions(store, papra, index)
+    cleanup = await indexing.run_cleanup(store, papra, index, now=due(store))
+
+    assert (result.refs_marked, result.upstream_pending, result.upstream_deleted) == (1, 0, 0)
+    assert cleanup == CleanupResult(attempted=0, deleted=0, deferred=0, failed=0)
+    assert index.deleted == []
+    ref = store.ledger_get(ORG, DOC_ID)
+    assert ref.deleted_at is not None
+    assert ref.kreuzakt_id == 7 and ref.delivered_generation == store.get_generation()
+    assert ref.cleanup_state == "none"
+    # Hidden from MCP authorization resolution while in trash.
+    assert store.ledger_resolve([7], generation=store.get_generation()) == []
+
+
+async def test_restoring_a_trashed_document_keeps_its_valid_binding_intact(store, papra, index):
+    """Restoring from Papra's trash clears `deleted_at` and reuses the intact Kreuzakt binding."""
+    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    await indexing.reconcile_deletions(store, papra, index)
+    assert store.ledger_get(ORG, DOC_ID).deleted_at is not None
+    assert store.ledger_get(ORG, DOC_ID).kreuzakt_id == 7
+
+    papra.documents[(ORG, DOC_ID)]["isDeleted"] = False
+    papra.documents[(ORG, DOC_ID)]["deletedAt"] = None
+    result = await indexing.reconcile_deletions(store, papra, index)
+
+    assert result.restored == 1
+    ref = store.ledger_get(ORG, DOC_ID)
+    assert ref.deleted_at is None
+    assert ref.kreuzakt_id == 7
+    assert ref.delivered_generation == store.get_generation()
+    assert [r.papra_document_id for r in
+            store.ledger_resolve([7], generation=store.get_generation())] == [DOC_ID]
+    assert store.claim_next_job("index") is None, "a valid binding should not force re-indexing"
+
+
+async def test_trashed_then_purged_document_queues_and_deletes_immediately(store, papra, index):
+    """Emptying Papra's trash (`DELETED_THERE` -> `GONE`) queues and deletes with no grace delay."""
+    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    papra.add("doc-keeper")
+
+    first = await indexing.reconcile_deletions(store, papra, index)
+    assert (first.refs_marked, first.upstream_pending) == (1, 0)
+    assert store.ledger_get(ORG, DOC_ID).kreuzakt_id == 7
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "none"
+
+    # Second pass while still in trash is a no-op (not re-marked, nothing queued).
+    still_trashed = await indexing.reconcile_deletions(store, papra, index)
+    assert (still_trashed.refs_marked, still_trashed.upstream_pending) == (0, 0)
+    assert index.deleted == []
+
+    # Permanently purged from Papra's trash (404).
+    papra.documents.pop((ORG, DOC_ID))
+    purged = await indexing.reconcile_deletions(store, papra, index)
+    assert (purged.refs_marked, purged.upstream_pending) == (1, 1)
+    ref = store.ledger_get(ORG, DOC_ID)
+    assert ref.kreuzakt_id is None
+    assert ref.cleanup_state == "pending"
+
+    # Immediate execution with no extra grace delay (default `now=None`).
+    cleanup = await indexing.run_cleanup(store, papra, index)
+    assert cleanup == CleanupResult(attempted=1, deleted=1, deferred=0, failed=0)
+    assert index.deleted == [7]
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "done"
+
+
+async def test_shared_bytes_trashed_sibling_protects_kreuzakt_until_both_are_purged(
+        store, papra, index):
+    """Bucket A trashed (`DELETED_THERE`) + Bucket B purged (`GONE`) keeps Kreuzakt alive."""
+    seed_reference(store, papra, org=ORG, document_id="doc-a", kreuzakt_id=7, deleted=True)
+    seed_reference(store, papra, org=OTHER_ORG, document_id="doc-b", kreuzakt_id=7, deleted=False)
+    papra.add("keeper-a", org=ORG)
+    papra.add("keeper-b", org=OTHER_ORG)
+
+    # Trash A, permanently delete B.
+    papra.documents.pop((OTHER_ORG, "doc-b"))
+
+    first = await indexing.reconcile_deletions(store, papra, index)
+    cleanup_first = await indexing.run_cleanup(store, papra, index)
+
+    assert (first.refs_marked, first.upstream_pending) == (2, 0)
+    assert cleanup_first.deleted == 0
+    assert index.deleted == [], "Bucket A is still restorable in trash, so Kreuzakt must stay alive"
+    assert store.ledger_get(ORG, "doc-a").kreuzakt_id == 7
+    assert store.ledger_get(OTHER_ORG, "doc-b").kreuzakt_id is None
+    assert store.ledger_get(OTHER_ORG, "doc-b").cleanup_state == "none"
+
+    # Now permanently delete A as well: zero holders left -> immediate Kreuzakt deletion.
+    papra.documents.pop((ORG, "doc-a"))
+    second = await indexing.reconcile_deletions(store, papra, index)
+    cleanup_second = await indexing.run_cleanup(store, papra, index)
+
+    assert (second.refs_marked, second.upstream_pending) == (1, 1)
+    assert cleanup_second == CleanupResult(attempted=1, deleted=1, deferred=0, failed=0)
+    assert index.deleted == [7]
+    assert store.ledger_get(ORG, "doc-a").cleanup_state == "done"
+
+
+async def test_run_cleanup_vetoes_when_papra_document_is_still_in_trash(store, papra, index):
+    """A queued cleanup row whose Papra document answers `DELETED_THERE` is never deleted."""
+    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    store.ledger_mark_deleted(papra_org_id=ORG, papra_document_id=DOC_ID)
+    store.ledger_queue_cleanup(papra_org_id=ORG, papra_document_id=DOC_ID,
+                               due_at=indexing._store_now(), kreuzakt_id=7,
+                               generation=store.get_generation())
+
+    cleanup = await indexing.run_cleanup(store, papra, index)
+
+    assert cleanup == CleanupResult(attempted=1, deleted=0, deferred=1, failed=0)
+    assert index.deleted == []
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "skipped"
+
+
+async def test_run_cleanup_vetoes_when_another_trashed_reference_still_holds_kreuzakt_id(
+        store, papra, index):
+    """Even if one row is `GONE` and queued, a trashed sibling holding the id vetoes deletion."""
+    seed_reference(store, papra, org=ORG, document_id="doc-a", kreuzakt_id=7, deleted=True)
+    seed_reference(store, papra, org=OTHER_ORG, document_id="doc-b", kreuzakt_id=7, deleted=False)
+    store.ledger_mark_deleted(papra_org_id=ORG, papra_document_id="doc-a")
+    papra.documents.pop((OTHER_ORG, "doc-b"))
+    store.ledger_mark_deleted(papra_org_id=OTHER_ORG, papra_document_id="doc-b")
+    store.ledger_unbind(expected_kreuzakt_id=7, generation=store.get_generation(),
+                        reason="test setup", papra_org_id=OTHER_ORG, papra_document_id="doc-b")
+    store.ledger_queue_cleanup(papra_org_id=OTHER_ORG, papra_document_id="doc-b",
+                               due_at=indexing._store_now(), kreuzakt_id=7,
+                               generation=store.get_generation())
+
+    cleanup = await indexing.run_cleanup(store, papra, index)
+
+    assert cleanup == CleanupResult(attempted=1, deleted=0, deferred=1, failed=0)
+    assert index.deleted == []
+    assert store.ledger_get(OTHER_ORG, "doc-b").cleanup_state == "skipped"
+
+
+# --- Fix Round 1: edge cases and crash safety -------------------------------------
+
+
+async def test_sole_trashed_doc_in_org_is_purged_even_when_listing_is_empty(store, papra, index):
+    """Finding #1: when the ONLY document in an org is trashed and then permanently purged,
+    `list_documents` returns `([], 0)` (`_ListingEmpty`). Because `live == 0` and `debt == 0`,
+    `reconcile_deletions` must still probe trashed-bound current-generation refs (without
+    quarantining the bucket) so permanent deletion propagates to Kreuzakt.
+    """
+    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    first = await indexing.reconcile_deletions(store, papra, index)
+    assert (first.refs_marked, first.upstream_pending, first.quarantined) == (1, 0, 0)
+    assert store.ledger_get(ORG, DOC_ID).kreuzakt_id == 7
+
+    # Permanently purge the only doc in ORG: listing is now completely empty (`([], 0)`).
+    papra.documents.clear()
+    second = await indexing.reconcile_deletions(store, papra, index)
+    cleanup = await indexing.run_cleanup(store, papra, index)
+
+    assert (second.aborted, second.quarantined) == (False, 0)
+    assert (second.refs_marked, second.upstream_pending) == (1, 1)
+    assert cleanup == CleanupResult(attempted=1, deleted=1, deferred=0, failed=0)
+    assert index.deleted == [7]
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "done"
+    assert store.ledger_get(ORG, DOC_ID).kreuzakt_id is None
+
+
+async def test_cancellation_mid_apply_mark_keeps_binding_for_next_pass_recovery(
+        store, papra, index, monkeypatch):
+    """Finding #2: an error or cancellation during `_index_lacks_document` must NOT leave the
+    row unbound without a queued cleanup intent. Keeping `kreuzakt_id` intact until the single
+    atomic `ledger_mark_purged` transaction lets the next pass recover and clean up Kreuzakt.
+    """
+    seed_purged(store, papra, kreuzakt_id=7)
+    real_probe = indexing._index_lacks_document
+    failed_once = False
+
+    async def cancel_once(kz, kreuzakt_id):
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("simulated crash during index probe")
+        return await real_probe(kz, kreuzakt_id)
+
+    monkeypatch.setattr(indexing, "_index_lacks_document", cancel_once)
+
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        await indexing.reconcile_deletions(store, papra, index)
+
+    # Binding MUST still be intact so the reference is not orphaned!
+    mid = store.ledger_get(ORG, DOC_ID)
+    assert mid.kreuzakt_id == 7, "row was unbound before cleanup intent was durably committed"
+    assert mid.cleanup_state == "none"
+
+    # Next pass recovers cleanly and deletes Kreuzakt entry 7.
+    recovered = await indexing.reconcile_deletions(store, papra, index)
+    cleanup = await indexing.run_cleanup(store, papra, index)
+
+    assert (recovered.refs_marked, recovered.upstream_pending) == (1, 1)
+    assert cleanup == CleanupResult(attempted=1, deleted=1, deferred=0, failed=0)
+    assert index.deleted == [7]
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "done"
+
+
+async def test_restored_and_rebound_row_after_prior_cleanup_done_still_purges_new_id(
+        store, papra, index):
+    """Finding #3: a row whose prior lifecycle ended in `cleanup_state='done'` (restored and
+    rebound to a new `kreuzakt_id`) must cleanly transition trashed -> purged and delete the
+    new `kreuzakt_id` from Kreuzakt.
+    """
+    seed_purged(store, papra, kreuzakt_id=7)
+    await indexing.reconcile_deletions(store, papra, index)
+    first_cleanup = await indexing.run_cleanup(store, papra, index)
+    assert (first_cleanup.deleted, index.deleted) == (1, [7])
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "done"
+
+    # Restore and rebind to a new Kreuzakt document id (12).
+    papra.add(DOC_ID)
+    restored = await indexing.reconcile_deletions(store, papra, index)
+    assert restored.restored == 1
+    store.ledger_set_kreuzakt_id(papra_org_id=ORG, papra_document_id=DOC_ID,
+                                 kreuzakt_id=12, generation=store.get_generation())
+    rebound = store.ledger_get(ORG, DOC_ID)
+    assert rebound.cleanup_state == "none" and rebound.cleanup_kreuzakt_id is None
+
+    # Also test a legacy row that ALREADY has `cleanup_state='done'` alongside a live binding
+    # (e.g. from before this upgrade): trash it, then purge it.
+    store._conn.execute(
+        "UPDATE index_ledger SET cleanup_state = 'done'"
+        " WHERE papra_org_id = ? AND papra_document_id = ?",
+        (ORG, DOC_ID),
+    )
+    store._conn.commit()
+
+    papra.documents[(ORG, DOC_ID)]["isDeleted"] = True
+    papra.documents[(ORG, DOC_ID)]["deletedAt"] = "2026-12-01T10:00:00.000Z"
+    trashed = await indexing.reconcile_deletions(store, papra, index)
+    assert (trashed.refs_marked, trashed.upstream_pending) == (1, 0)
+    assert store.ledger_get(ORG, DOC_ID).kreuzakt_id == 12
+
+    papra.documents.pop((ORG, DOC_ID))
+    purged = await indexing.reconcile_deletions(store, papra, index)
+    second_cleanup = await indexing.run_cleanup(store, papra, index)
+
+    assert (purged.refs_marked, purged.upstream_pending) == (1, 1)
+    assert second_cleanup == CleanupResult(attempted=1, deleted=1, deferred=0, failed=0)
+    assert index.deleted == [7, 12]
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "done"
+
+
+async def test_real_papra_listing_omitting_trashed_docs_transitions_trash_to_purge(
+        store, papra, index):
+    """Finding #5: real Papra omits trashed documents from `GET /documents` (`deleted_there is
+    None` for both trashed and purged). Verify all three passes:
+    1) trashed -> marked without queueing;
+    2) still trashed -> re-probed via `_ask_papra` (`DELETED_THERE`) -> no-op;
+    3) permanently purged -> `GONE` (404) -> queued and deleted immediately.
+    """
+    papra.omit_trashed_from_listing = True
+    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    papra.add("doc-keeper", mimeType="image/png")
+
+    # Pass 1: doc is in trash and omitted from listing -> marked deleted, binding kept.
+    pass1 = await indexing.reconcile_deletions(store, papra, index)
+    assert (pass1.refs_marked, pass1.upstream_pending) == (1, 0)
+    ref1 = store.ledger_get(ORG, DOC_ID)
+    assert ref1.deleted_at is not None and ref1.kreuzakt_id == 7 and ref1.cleanup_state == "none"
+
+    # Pass 2: still in trash, omitted from listing -> re-probed -> DELETED_THERE -> no-op.
+    gets_before = papra.get_calls
+    pass2 = await indexing.reconcile_deletions(store, papra, index)
+    assert papra.get_calls == gets_before + 1, "already-trashed bound doc must be re-probed"
+    assert (pass2.refs_marked, pass2.upstream_pending) == (0, 0)
+    ref2 = store.ledger_get(ORG, DOC_ID)
+    assert ref2.kreuzakt_id == 7 and ref2.cleanup_state == "none"
+    assert index.deleted == []
+
+    # Pass 3: permanently purged from trash -> 404 (GONE) -> queued & deleted immediately.
+    papra.documents.pop((ORG, DOC_ID))
+    pass3 = await indexing.reconcile_deletions(store, papra, index)
+    cleanup = await indexing.run_cleanup(store, papra, index)
+    assert (pass3.refs_marked, pass3.upstream_pending) == (1, 1)
+    assert cleanup == CleanupResult(attempted=1, deleted=1, deferred=0, failed=0)
+    assert index.deleted == [7]
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "done"
+
+
+# --- Fix Round 2: empty-listing debt & pre-Slice-16 unbound pending rows ----------
+
+
+async def test_empty_listing_with_unrelated_cleanup_debt_still_purges_trashed_bound_doc(
+        store, papra, index):
+    """Major #1: when `live == 0` and an unrelated row in the org has cleanup debt
+    (`cleanup_state='failed'`), `_ListingEmpty` must still propose `trashed_bound` rows for
+    `_ask_papra` confirmation so permanent deletion (`GONE` / 404) propagates to Kreuzakt.
+    """
+    gen = store.get_generation()
+    # Unrelated row with cleanup_state='failed' (debt == 1).
+    seed_ledger(store, org=ORG, document_id="doc-1", file_hash="aa" * 32, kreuzakt_id=10)
+    store.ledger_mark_deleted(papra_org_id=ORG, papra_document_id="doc-1")
+    store.ledger_unbind(expected_kreuzakt_id=10, generation=gen, reason="prior purge",
+                        papra_org_id=ORG, papra_document_id="doc-1")
+    store.ledger_queue_cleanup(papra_org_id=ORG, papra_document_id="doc-1",
+                               due_at=indexing._store_now(), kreuzakt_id=10, generation=gen)
+    for _ in range(CLEANUP_MAX_ATTEMPTS):
+        store.ledger_cleanup_result(papra_org_id=ORG, papra_document_id="doc-1", ok=False,
+                                    next_at=indexing._store_now(), reason="simulated 500")
+    assert store.ledger_get(ORG, "doc-1").cleanup_state == "failed"
+
+    # Trashed-bound row permanently purged from Papra while listing returns `([], 0)`.
+    seed_ledger(store, org=ORG, document_id="doc-2", file_hash="bb" * 32, kreuzakt_id=20)
+    store.ledger_mark_deleted(papra_org_id=ORG, papra_document_id="doc-2")
+    assert store.ledger_get(ORG, "doc-2").cleanup_state == "none"
+    assert papra.documents == {}
+
+    result = await indexing.reconcile_deletions(store, papra, index)
+    cleanup = await indexing.run_cleanup(store, papra, index)
+
+    assert (result.aborted, result.quarantined) == (False, 0)
+    assert (result.refs_marked, result.upstream_pending) == (1, 1)
+    assert cleanup == CleanupResult(attempted=1, deleted=1, deferred=0, failed=0)
+    assert index.deleted == [20]
+    assert store.ledger_get(ORG, "doc-2").cleanup_state == "done"
+    assert store.ledger_get(ORG, "doc-2").kreuzakt_id is None
+    assert store.ledger_get(ORG, "doc-1").cleanup_state == "failed"
+
+
+async def test_run_cleanup_keeps_pre_slice16_unbound_pending_row_until_permanently_purged(
+        store, papra, index, caplog):
+    """Minor #2: a pre-Slice-16 row already unbound (`kreuzakt_id=None`) with
+    `cleanup_state='pending'` whose Papra document is still in trash (`DELETED_THERE`) must
+    stay `pending` with `cleanup_kreuzakt_id` and `cleanup_attempts` intact so it deletes
+    cleanly once Papra permanently purges it (`GONE` / 404).
+    """
+    gen = store.get_generation()
+    seed_reference(store, papra, kreuzakt_id=7, deleted=True)
+    store.ledger_mark_deleted(papra_org_id=ORG, papra_document_id=DOC_ID)
+    store.ledger_unbind(expected_kreuzakt_id=7, generation=gen, reason="pre-slice-16",
+                        papra_org_id=ORG, papra_document_id=DOC_ID)
+    store.ledger_queue_cleanup(papra_org_id=ORG, papra_document_id=DOC_ID,
+                               due_at=indexing._store_now(), kreuzakt_id=7, generation=gen)
+    before = store.ledger_get(ORG, DOC_ID)
+    assert before.kreuzakt_id is None and before.cleanup_state == "pending"
+
+    # Pass 1: still in trash -> deferred, stays pending, no Kreuzakt delete, no attempts spent.
+    caplog.set_level(logging.INFO, logger="papra_suite.indexing")
+    first = await indexing.run_cleanup(store, papra, index)
+    assert first == CleanupResult(attempted=1, deleted=0, deferred=1, failed=0)
+    assert index.deleted == []
+    mid = store.ledger_get(ORG, DOC_ID)
+    assert mid.cleanup_state == "pending"
+    assert mid.cleanup_kreuzakt_id == 7
+    assert mid.cleanup_attempts == 0
+    assert any(record.levelno == logging.INFO and DOC_ID in record.getMessage()
+               for record in caplog.records)
+
+    # Pass 2: permanently purged (404 / GONE) -> deletes cleanup_kreuzakt_id=7 cleanly.
+    papra.documents.pop((ORG, DOC_ID))
+    second = await indexing.run_cleanup(store, papra, index)
+    assert second == CleanupResult(attempted=1, deleted=1, deferred=0, failed=0)
+    assert index.deleted == [7]
+    assert store.ledger_get(ORG, DOC_ID).cleanup_state == "done"

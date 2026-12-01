@@ -103,7 +103,7 @@ FORBIDDEN_WRITE_NAMES = frozenset({
     # store
     "migrate", "set_setting", "clear_setting", "bump_generation", "append_log_line",
     "record_ingest_event", "ledger_upsert_reference", "ledger_mark_deleted",
-    "ledger_mark_restored", "ledger_queue_cleanup", "ledger_record_delivery",
+    "ledger_mark_purged", "ledger_mark_restored", "ledger_queue_cleanup", "ledger_record_delivery",
     "ledger_record_content_conflict", "ledger_resolve_content_keep_papra",
     "ledger_resolve_content_replace",
     "ledger_set_gate", "add_document", "add_org",

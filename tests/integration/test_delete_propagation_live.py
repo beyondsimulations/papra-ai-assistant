@@ -71,6 +71,7 @@ class Buckets:
     first: str
     second: str
     token: str
+    session_cookies: dict[str, str]
 
 
 @pytest.fixture
@@ -99,6 +100,7 @@ async def buckets(tmp_path):
             org_ids.append(created.json()["organization"]["id"])
         token = http.post("/api/api-keys",
                           json={"name": f"del-{suffix}", "permissions": PERMS}).json()["token"]
+        session_cookies = dict(http.cookies)
 
     store = Store(tmp_path / "state.db")
     store.migrate()
@@ -107,7 +109,7 @@ async def buckets(tmp_path):
     papra = PapraClient(PAPRA_TEST_URL, token)
     kreuzakt = KreuzaktClient(os.environ.get("PAPRA_KREUZAKT_URL", KREUZAKT_URL))
     yield Buckets(store=store, papra=papra, kreuzakt=kreuzakt, first=org_ids[0],
-                  second=org_ids[1], token=token)
+                  second=org_ids[1], token=token, session_cookies=session_cookies)
     await papra.aclose()
     await kreuzakt.aclose()
     store.close()
@@ -158,6 +160,23 @@ def _trash(stack: Buckets, org_id: str, document_id: str) -> None:
         response = http.request("DELETE",
                                 f"/api/organizations/{org_id}/documents/{document_id}")
         response.raise_for_status()
+
+
+def _purge(stack: Buckets, org_id: str, document_id: str) -> None:
+    """Permanently delete a trashed document from Papra's trash (so GET answers 404).
+
+    Tries the API key first and falls back to the signed-in user session cookie if Papra's
+    trash-delete route requires session auth.
+    """
+    path = f"/api/organizations/{org_id}/documents/trash/{document_id}"
+    with httpx.Client(base_url=PAPRA_TEST_URL, timeout=30.0,
+                      headers={"Authorization": f"Bearer {stack.token}"}) as http:
+        response = http.request("DELETE", path)
+    if response.status_code in (401, 403) and stack.session_cookies:
+        with httpx.Client(base_url=PAPRA_TEST_URL, timeout=30.0,
+                          cookies=stack.session_cookies) as http:
+            response = http.request("DELETE", path)
+    response.raise_for_status()
 
 
 def _other_form_of(document_id: str) -> str:
@@ -271,6 +290,7 @@ async def test_one_reference_going_away_leaves_the_survivor_searchable(buckets, 
         f"one buffer in two buckets: {first_id} vs {second_id}"
 
     _trash(buckets, buckets.first, gone)
+    _purge(buckets, buckets.first, gone)
 
     result = await reconcile_deletions(buckets.store, buckets.papra, buckets.kreuzakt)
     cleanup = await run_cleanup(buckets.store, buckets.papra, buckets.kreuzakt)
@@ -279,6 +299,7 @@ async def test_one_reference_going_away_leaves_the_survivor_searchable(buckets, 
     assert cleanup.deleted == 0, "one reference of several is not a delete"
     ref = buckets.store.ledger_get(buckets.first, gone)
     assert ref.deleted_at is not None and ref.cleanup_state == "none"
+    assert ref.kreuzakt_id is None
     survivor = buckets.store.ledger_get(buckets.second, kept)
     assert survivor.deleted_at is None
     assert survivor.kreuzakt_id == first_id, \
@@ -325,15 +346,29 @@ async def test_the_index_entry_dies_with_the_last_reference_and_not_before(bucke
     assert first_id == second_id, "one buffer in two buckets is one index entry"
 
     _trash(buckets, buckets.first, first)
-    one_gone = await sweep_once(buckets.store, buckets.papra, kreuzakt=buckets.kreuzakt)
+    one_trashed = await sweep_once(buckets.store, buckets.papra, kreuzakt=buckets.kreuzakt)
 
-    assert (one_gone.deletions_marked, one_gone.cleanup_deleted) == (1, 0)
+    assert (one_trashed.deletions_marked, one_trashed.cleanup_deleted) == (1, 0)
     assert (await buckets.kreuzakt.get_document(first_id)).id == first_id
 
     _trash(buckets, buckets.second, second)
-    both_gone = await sweep_once(buckets.store, buckets.papra, kreuzakt=buckets.kreuzakt)
+    both_trashed = await sweep_once(buckets.store, buckets.papra, kreuzakt=buckets.kreuzakt)
 
-    assert (both_gone.deletions_marked, both_gone.cleanup_deleted) == (1, 1)
+    assert (both_trashed.deletions_marked, both_trashed.cleanup_deleted) == (1, 0)
+    assert (await buckets.kreuzakt.get_document(first_id)).id == first_id, \
+        "trashing both copies must keep the Kreuzakt entry intact until permanent deletion"
+
+    _purge(buckets, buckets.first, first)
+    one_purged = await sweep_once(buckets.store, buckets.papra, kreuzakt=buckets.kreuzakt)
+
+    assert (one_purged.deletions_marked, one_purged.cleanup_deleted) == (1, 0)
+    assert (await buckets.kreuzakt.get_document(first_id)).id == first_id, \
+        "second copy is still restorable in trash, so Kreuzakt must stay alive"
+
+    _purge(buckets, buckets.second, second)
+    both_purged = await sweep_once(buckets.store, buckets.papra, kreuzakt=buckets.kreuzakt)
+
+    assert (both_purged.deletions_marked, both_purged.cleanup_deleted) == (1, 1)
     with pytest.raises(KreuzaktError) as missing:
         await buckets.kreuzakt.get_document(first_id)
     assert missing.value.status == 404

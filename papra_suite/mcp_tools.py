@@ -50,6 +50,7 @@ from urllib.parse import quote, urlparse
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel
 
+from papra_suite.indexing import papra_document_is_deleted
 from papra_suite.kreuzakt_client import (
     KreuzaktError,
     KzDocument,
@@ -57,6 +58,7 @@ from papra_suite.kreuzakt_client import (
     _hit_from_row,
     is_document_watermark,
 )
+from papra_suite.papra_client import PapraError
 
 # `_hit_from_row` is imported rather than re-written: it is the single check that a Kreuzakt row
 # carries the fields the bridge depends on, and the house precedent for borrowing a private
@@ -458,14 +460,19 @@ def _item(hit: KzHit, ref, live: dict | None) -> SearchItem:
     )
 
 
-#: Sentinel for "Papra did not answer", distinct from "Papra answered and there is nothing there".
+#: Sentinel for "Papra did not answer", distinct from `MISSING` (confirmed 404).
 #: Both mean *do not show it*; keeping them apart is what lets `dropped_lookup_error` count the
 #: failures and only the failures.
 UNKNOWN = object()
+#: Sentinel for a confirmed Papra 404 ("Papra answered and the document is permanently gone"),
+#: kept distinct from `None` so a malformed `{"document": null}` body still fails closed as
+#: `index_unavailable` instead of silently counting as `dropped_deleted`.
+MISSING = object()
 
 
-async def _live_document(papra, call: CallScope, ref) -> dict | None | object:
-    """Papra's current record for one reference, cached for this call, or `UNKNOWN` if unanswered.
+async def _live_document(papra, call: CallScope, ref) -> dict | object:
+    """Papra's current record for one reference, cached for this call, `MISSING` on 404, or
+    `UNKNOWN` if unanswered.
 
     The cache lives on the call, not on the module: the claim a result makes is "live as of this
     answer", and a cache that outlives a call would answer a second search with the first search's
@@ -478,9 +485,9 @@ async def _live_document(papra, call: CallScope, ref) -> dict | None | object:
     changes no observable behaviour of `search_documents`. The contract is still worth pinning, at
     the helper, because it is the helper that would be reused the first time that stops being true.
 
-    Any exception at all is `UNKNOWN`. Not distinguishing a 404 from a timeout is deliberate — both
-    mean "cannot be shown", and the difference is Papra's internals rather than something the caller
-    may act on. It is counted, so an outage is a number rather than a quietly short page.
+    A `PapraError` with `status == 404` returns `MISSING` ("Papra answered and the document is
+    permanently gone"), so `resolve_hits` counts it as `dropped_deleted` without marking the page
+    `partial`. Any other failure is `UNKNOWN` and counted in `dropped_lookup_error`.
     """
     key = (ref.papra_org_id, ref.papra_document_id)
     if key in call.live:
@@ -488,9 +495,16 @@ async def _live_document(papra, call: CallScope, ref) -> dict | None | object:
     async with call.semaphore():
         try:
             record = await papra.get_document(ref.papra_org_id, ref.papra_document_id)
-        # Any failure at all is UNKNOWN, i.e. "do not show this one". Broad on purpose: the caller's
-        # question is whether the document may be shown, and Papra refusing to say is one answer
-        # whether it arrived as a 404, a timeout, or a body this client cannot read.
+        except PapraError as error:
+            if error.status == 404:
+                record = MISSING
+            else:
+                record = UNKNOWN
+                name = type(error).__name__
+                if name not in call.stats.lookup_error_types and len(
+                        call.stats.lookup_error_types) < 3:
+                    call.stats.lookup_error_types.append(name)
+        # Any other failure is UNKNOWN, i.e. "do not show this one".
         except Exception as error:  # noqa: BLE001
             record = UNKNOWN
             # The type name only, bounded and deduplicated: `_log_what_the_caller_was_not_told`
@@ -589,7 +603,7 @@ async def resolve_hits(ctx, store, papra, hits, *, generation: int, call: CallSc
             if record is UNKNOWN:
                 call.stats.dropped_lookup_error += 1
                 continue
-            if record.get("isDeleted"):
+            if record is MISSING or papra_document_is_deleted(record):
                 call.stats.dropped_deleted += 1
                 continue
             seen_for_hit[hit.id] = seen_for_hit.get(hit.id, 0) + 1
@@ -1161,6 +1175,17 @@ async def _live_record(papra, ref, *, what: str) -> dict:
     """
     try:
         record = await papra.get_document(ref.papra_org_id, ref.papra_document_id)
+    except PapraError as error:
+        if error.status == 404:
+            raise DocumentNotFound(
+                "papra reports this document as deleted, so it is not shown even though the index "
+                "still holds a row for it") from None
+        logger.warning("mcp: %s could not read papra's live record for one document (%s), so it is "
+                       "refused rather than reported present or absent", what,
+                       type(error).__name__)
+        raise IndexUnavailable(
+            "papra would not say whether this document is still there, so it can be reported as "
+            "neither") from error
     except Exception as error:  # noqa: BLE001 - "could not find out" is one answer here
         logger.warning("mcp: %s could not read papra's live record for one document (%s), so it is "
                        "refused rather than reported present or absent", what,
@@ -1168,7 +1193,7 @@ async def _live_record(papra, ref, *, what: str) -> dict:
         raise IndexUnavailable(
             "papra would not say whether this document is still there, so it can be reported as "
             "neither") from error
-    if record.get("isDeleted"):
+    if papra_document_is_deleted(record):
         raise DocumentNotFound(
             "papra reports this document as deleted, so it is not shown even though the index "
             "still holds a row for it")
