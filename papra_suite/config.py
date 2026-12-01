@@ -63,6 +63,7 @@ class AppConfig:
     mcp_url: str
     mcp_host: str
     mcp_port: int
+    dashboard_enabled: bool = False
 
 
 DEFAULT_BIND = "127.0.0.1:8080"
@@ -549,4 +550,5 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         # this listener is built to be published by `tailscale serve`, not by a reachable interface.
         mcp_host=_host_env(env, "PAPRA_MCP_HOST", "127.0.0.1"),
         mcp_port=_port_env(env, "PAPRA_MCP_PORT", 8765),
+        dashboard_enabled=_bool_env(env, "PAPRA_DASHBOARD_ENABLED", False),
     )

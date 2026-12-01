@@ -1,0 +1,1140 @@
+"""Slim Dashboard Part 1: Starlette + stdlib operator UI, auth, CSRF, health probes."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+from collections.abc import Callable
+from typing import Any
+from urllib.parse import parse_qs, quote
+
+from starlette.applications import Starlette
+from starlette.datastructures import MutableHeaders
+from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from starlette.routing import Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from papra_suite import mailbox_health, mailbox_ops
+from papra_suite.dashboard_auth import (
+    SECURITY_HEADERS,
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_S,
+    DashboardSession,
+    create_session_token,
+    csrf_token_for,
+    verify_admin_password,
+    verify_csrf_token,
+    verify_session_token,
+)
+from papra_suite.mail import MailboxSession
+from papra_suite.store import (
+    VALID_SSL_MODES,
+    Store,
+    mailbox_activation_eligible,
+    sanitize_event_text,
+)
+
+logger = logging.getLogger("papra_suite.dashboard")
+
+_MAX_FORM_BYTES = 65536
+_MAX_IMAP_UID = 0xFFFFFFFF
+_PROBE_TIMEOUT_S = 3.0
+_JOB_KINDS = ("index", "ocr", "title")
+_JOB_STATUSES = ("pending", "running", "done", "failed")
+
+_FLASH_MESSAGES: dict[str, tuple[str, str]] = {
+    "mailbox_created": (
+        "ok",
+        "Mailbox created in paused state. Test and activate it to start polling.",
+    ),
+    "connection_ok": ("ok", "IMAP connection and read-only INBOX check succeeded."),
+    "connection_failed": ("err", "IMAP connection test failed."),
+    "mailbox_activated": ("ok", "Mailbox activation boundary recorded and polling enabled."),
+    "mailbox_not_activatable": ("err", "Mailbox is not eligible for initial activation."),
+    "activation_failed": ("err", "Could not snapshot IMAP activation boundary."),
+    "mailbox_paused": ("ok", "Mailbox paused."),
+    "poll_in_flight": ("err", "Mailbox poll is in progress; retry pause in a moment."),
+    "mailbox_unpaused": ("ok", "Mailbox unpaused."),
+    "activation_required": ("err", "Cannot unpause before the mailbox has been activated."),
+    "unpause_refused": ("err", "Mailbox could not be unpaused."),
+    "epoch_recovery_required": (
+        "err",
+        "Mailbox is epoch-blocked; offline epoch recovery is required.",
+    ),
+    "mailbox_replayed": ("ok", "Mailbox cursor rewound for replay."),
+    "pause_before_replay": ("err", "Pause the mailbox before replaying its cursor."),
+    "replay_confirmation_required": ("err", "Replay requires explicit confirmation."),
+    "replay_forward_refused": ("err", "Replay refused: cannot move cursor forward."),
+    "invalid_from_uid": ("err", "Invalid from_uid: must be a non-negative integer."),
+    "replay_failed": ("err", "Mailbox replay failed."),
+    "mailbox_deleted": ("ok", "Mailbox deleted."),
+    "delete_confirmation_required": ("err", "Deletion requires explicit confirmation."),
+    "unknown_mailbox": ("err", "Mailbox not found."),
+    "invalid_mailbox_fields": ("err", "Invalid mailbox fields."),
+    "invalid_organisation_assignment": ("err", "Choose an existing org or provide a Papra org ID."),
+    "unknown_local_organisation": ("err", "Selected local organisation was not found."),
+    "invalid_organisation_id": ("err", "Invalid Papra organisation ID."),
+    "organisation_name_required": ("err", "Organisation name is required for a new Papra org ID."),
+    "organisation_name_conflict": (
+        "err",
+        "Organisation name conflicts with existing local mapping.",
+    ),
+    "organisation_access_failed": ("err", "Could not verify access to the Papra organisation."),
+    "create_failed": ("err", "Could not create mailbox."),
+}
+
+_ONBOARDING_ERROR_CODES = frozenset({
+    "invalid_mailbox_fields",
+    "invalid_organisation_assignment",
+    "unknown_local_organisation",
+    "invalid_organisation_id",
+    "organisation_name_required",
+    "organisation_name_conflict",
+    "organisation_access_failed",
+})
+
+_BASE_CSS = """
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1f2937;
+       background: #f8fafc; line-height: 1.45; }
+nav { background: #0f172a; color: #f8fafc; padding: 0.75rem 1.25rem; display: flex;
+      gap: 1rem; align-items: center; flex-wrap: wrap; }
+nav a { color: #e2e8f0; text-decoration: none; font-weight: 500; }
+nav a:hover, nav a.active { color: #ffffff; text-decoration: underline; }
+nav .spacer { flex: 1; }
+nav form { margin: 0; }
+nav button { background: #334155; color: #fff; border: 1px solid #475569; padding: 0.3rem 0.7rem;
+             border-radius: 4px; cursor: pointer; }
+main { max-width: 1120px; margin: 1.5rem auto; padding: 0 1rem 2rem; }
+h1 { margin: 0 0 1rem; font-size: 1.4rem; }
+h2 { margin: 1.5rem 0 0.6rem; font-size: 1.1rem; }
+.card { background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 1rem;
+        margin-bottom: 1rem; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem; }
+table { width: 100%; border-collapse: collapse; background: #fff; font-size: 0.9rem; }
+th, td { text-align: left; padding: 0.5rem 0.6rem; border-bottom: 1px solid #e2e8f0;
+         vertical-align: top; }
+th { background: #f1f5f9; font-weight: 600; }
+.badge { display: inline-block; padding: 0.12rem 0.45rem; border-radius: 4px; font-size: 0.8rem;
+         font-weight: 600; background: #e2e8f0; color: #1e293b; }
+.badge-ok { background: #dcfce7; color: #166534; }
+.badge-warn { background: #fef3c7; color: #92400e; }
+.badge-err { background: #fee2e2; color: #991b1b; }
+.flash { padding: 0.65rem 0.9rem; border-radius: 5px; margin-bottom: 1rem; border: 1px solid; }
+.flash-ok { background: #dcfce7; border-color: #86efac; color: #166534; }
+.flash-err { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
+.actions { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+.actions form { display: inline-flex; gap: 0.25rem; align-items: center; margin: 0; }
+input[type="text"], input[type="password"], input[type="number"], select {
+    padding: 0.35rem 0.5rem; border: 1px solid #cbd5e1; border-radius: 4px; font-size: 0.9rem;
+}
+button { padding: 0.35rem 0.65rem; border: 1px solid #cbd5e1; border-radius: 4px;
+         background: #f8fafc; cursor: pointer; font-size: 0.85rem; }
+button.primary { background: #0f172a; color: #fff; border-color: #0f172a; }
+button.danger { background: #fee2e2; color: #991b1b; border-color: #fca5a5; }
+.form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 0.75rem; margin-bottom: 0.75rem; }
+label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; font-weight: 500; }
+label.inline { flex-direction: row; align-items: center; gap: 0.3rem; font-weight: 400; }
+.login-box { max-width: 380px; margin: 4rem auto; }
+.muted { color: #64748b; font-size: 0.85rem; }
+"""
+
+
+class DashboardListenerDied(RuntimeError):
+    """The dashboard listener stopped serving unexpectedly."""
+
+
+class _SecurityHeadersMiddleware:
+    """Attach security headers to every HTTP response (HTML, JSON, redirects, errors)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for key, value in SECURITY_HEADERS.items():
+                    headers[key] = value
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+def _esc(value: object) -> str:
+    if value is None:
+        return ""
+    return html.escape(str(value), quote=True)
+
+
+def _html_response(body: str, *, status_code: int = 200) -> HTMLResponse:
+    return HTMLResponse(body, status_code=status_code, headers=SECURITY_HEADERS)
+
+
+def _redirect(location: str, *, status_code: int = 303) -> RedirectResponse:
+    return RedirectResponse(
+        location,
+        status_code=status_code,
+        headers={
+            "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "same-origin",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def _probe_json(payload: dict[str, str], *, status_code: int = 200) -> JSONResponse:
+    return JSONResponse(
+        payload,
+        status_code=status_code,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+async def _parse_form(request: Request) -> dict[str, str]:
+    chunks = bytearray()
+    async for chunk in request.stream():
+        chunks.extend(chunk)
+        if len(chunks) > _MAX_FORM_BYTES:
+            return {}
+    raw = bytes(chunks).decode("utf-8", errors="replace")
+    parsed = parse_qs(raw, keep_blank_values=True)
+    return {key: values[0] for key, values in parsed.items() if values}
+
+
+def _render_layout(
+    title: str,
+    content: str,
+    *,
+    csrf_token: str | None = None,
+    active: str = "",
+) -> str:
+    nav_html = ""
+    if csrf_token is not None:
+        links = [
+            ("/", "Status", "status"),
+            ("/mailboxes", "Mailboxes", "mailboxes"),
+            ("/jobs", "Jobs & Conflicts", "jobs"),
+            ("/mcp", "MCP", "mcp"),
+        ]
+        nav_items = "".join(
+            f'<a href="{href}" class="{"active" if key == active else ""}">{_esc(label)}</a>'
+            for href, label, key in links
+        )
+        nav_html = (
+            "<nav>"
+            f"{nav_items}"
+            '<span class="spacer"></span>'
+            '<form method="post" action="/logout">'
+            f'<input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">'
+            '<button type="submit">Log out</button>'
+            "</form>"
+            "</nav>"
+        )
+    return (
+        "<!doctype html>"
+        '<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{_esc(title)} — Papra Suite</title>"
+        f"<style>{_BASE_CSS}</style>"
+        f"</head><body>{nav_html}<main>{content}</main></body></html>"
+    )
+
+
+def _render_flash(code: str | None) -> str:
+    if not code or code not in _FLASH_MESSAGES:
+        return ""
+    level, text = _FLASH_MESSAGES[code]
+    css_class = "flash-ok" if level == "ok" else "flash-err"
+    return f'<div class="flash {css_class}">{_esc(text)}</div>'
+
+
+def _service_badge(state: str) -> str:
+    if state == "ok":
+        css = "badge-ok"
+    elif state == "unreachable":
+        css = "badge-err"
+    else:
+        css = "badge-warn"
+    return f'<span class="badge {css}">{_esc(state)}</span>'
+
+
+def _poll_state_badge(state: str) -> str:
+    if state == "healthy":
+        css = "badge-ok"
+    elif state in ("failing", "disabled_after_failures", "epoch_blocked",
+                   "epoch_verification_pending_or_interrupted"):
+        css = "badge-err"
+    else:
+        css = "badge-warn"
+    return f'<span class="badge {css}">{_esc(state)}</span>'
+
+
+async def _probe_papra(papra: Any, *, timeout_s: float = _PROBE_TIMEOUT_S) -> str:
+    if papra is None:
+        return "not_configured"
+    try:
+        await asyncio.wait_for(papra.whoami(), timeout=timeout_s)
+        return "ok"
+    except Exception:  # noqa: BLE001 - dashboard probe must never crash status page
+        return "unreachable"
+
+
+async def _probe_kreuzakt(kreuzakt: Any, *, timeout_s: float = _PROBE_TIMEOUT_S) -> str:
+    if kreuzakt is None:
+        return "not_configured"
+    try:
+        health = await asyncio.wait_for(kreuzakt.health(), timeout=timeout_s)
+    except Exception:  # noqa: BLE001 - dashboard probe must never crash status page
+        return "unreachable"
+    if isinstance(health, dict) and health.get("status") == "ok":
+        return "ok"
+    return "unreachable"
+
+
+def _read_status_snapshot(store: Store, config: Any) -> dict[str, Any]:
+    mb_status = mailbox_health.mailbox_status(store, config)
+    try:
+        orgs_by_id = {org.id: org for org in store.list_orgs()}
+    except Exception:  # noqa: BLE001
+        orgs_by_id = {}
+    job_counts: dict[str, dict[str, int]] = {}
+    for kind in _JOB_KINDS:
+        try:
+            job_counts[kind] = store.count_jobs_by_status(kind=kind)
+        except Exception:  # noqa: BLE001
+            job_counts[kind] = {}
+    try:
+        ledger_summary = store.ledger_stats()
+    except Exception:  # noqa: BLE001
+        ledger_summary = None
+    try:
+        conflicts_count = store.ledger_count_content_conflicts()
+    except Exception:  # noqa: BLE001
+        conflicts_count = None
+    return {
+        "mb_status": mb_status,
+        "orgs_by_id": orgs_by_id,
+        "job_counts": job_counts,
+        "ledger_summary": ledger_summary,
+        "conflicts_count": conflicts_count,
+    }
+
+
+def _read_mailboxes_snapshot(store: Store, config: Any) -> dict[str, Any]:
+    health = mailbox_health.mailbox_status(store, config)
+    safe_by_id = {row["id"]: row for row in (health.get("mailboxes") or [])}
+    return {
+        "mailboxes": store.list_mailboxes(),
+        "orgs": store.list_orgs(),
+        "safe_by_id": safe_by_id,
+    }
+
+
+def _activate_mailbox_live(store: Store, config: Any, mailbox_id: str) -> str:
+    mailbox_ops.register_secrets(store, config)
+    mailbox = store.get_mailbox(mailbox_id)
+    if mailbox is None:
+        return "unknown_mailbox"
+    if not mailbox_activation_eligible(mailbox):
+        return "mailbox_not_activatable"
+    session = MailboxSession(
+        host=mailbox.host,
+        port=mailbox.port,
+        username=mailbox.username,
+        password=mailbox.password,
+        ssl_mode=mailbox.ssl_mode,
+    )
+    try:
+        session.connect()
+        epoch, uid_next = session.read_activation_boundary()
+    except Exception:  # noqa: BLE001
+        return "activation_failed"
+    finally:
+        session.close()
+    try:
+        ok = store.activate_mailbox_boundary(mailbox, uidvalidity=epoch, uid_next=uid_next)
+    except ValueError:
+        return "activation_failed"
+    return "mailbox_activated" if ok else "mailbox_not_activatable"
+
+
+def _pause_mailbox_live(
+    store: Store,
+    mailbox_id: str,
+    *,
+    is_mailbox_polling: Callable[[str], bool] | None = None,
+) -> str:
+    if store.get_mailbox(mailbox_id) is None:
+        return "unknown_mailbox"
+    if is_mailbox_polling is not None and is_mailbox_polling(mailbox_id):
+        return "poll_in_flight"
+    ok = store.set_mailbox_operator_paused(mailbox_id, True)
+    if not ok:
+        if store.get_mailbox(mailbox_id) is None:
+            return "unknown_mailbox"
+        return "poll_in_flight"
+    return "mailbox_paused"
+
+
+def _mailbox_has_boundary_or_history(mailbox: Any) -> bool:
+    return (
+        (mailbox.activation_uidvalidity is not None and mailbox.activation_uid_next is not None)
+        or mailbox.uidvalidity is not None
+        or mailbox.last_seen_uid is not None
+        or mailbox.last_poll_at is not None
+    )
+
+
+def _unpause_mailbox_live(store: Store, mailbox_id: str) -> str:
+    mailbox = store.get_mailbox(mailbox_id)
+    if mailbox is None:
+        return "unknown_mailbox"
+    if mailbox.epoch_block_reason is not None or mailbox.epoch_verification_token is not None:
+        return "epoch_recovery_required"
+    if not _mailbox_has_boundary_or_history(mailbox):
+        return "activation_required"
+    ok = store.set_mailbox_operator_paused(mailbox_id, False)
+    return "mailbox_unpaused" if ok else "unpause_refused"
+
+
+def _replay_mailbox_live(
+    store: Store,
+    mailbox_id: str,
+    *,
+    confirm: str,
+    raw_from_uid: str,
+    is_mailbox_polling: Callable[[str], bool] | None = None,
+) -> tuple[str, bool]:
+    if confirm != "yes":
+        return "replay_confirmation_required", False
+    mailbox = store.get_mailbox(mailbox_id)
+    if mailbox is None:
+        return "unknown_mailbox", False
+    if mailbox.epoch_block_reason is not None or mailbox.epoch_verification_token is not None:
+        return "epoch_recovery_required", False
+    if not _mailbox_has_boundary_or_history(mailbox):
+        return "activation_required", False
+    if (mailbox.enabled and not mailbox.operator_paused) or (
+        is_mailbox_polling is not None and is_mailbox_polling(mailbox_id)
+    ):
+        return "pause_before_replay", False
+    from_uid: int | None = None
+    stripped = raw_from_uid.strip()
+    if stripped:
+        try:
+            parsed = int(stripped)
+        except ValueError:
+            return "invalid_from_uid", False
+        if parsed < 0 or parsed > _MAX_IMAP_UID:
+            return "invalid_from_uid", False
+        from_uid = parsed
+    try:
+        store.reset_mailbox_cursor(mailbox_id, from_uid=from_uid, confirmed=True)
+    except ValueError as err:
+        detail = str(err)
+        if "epoch_recovery_required" in detail:
+            return "epoch_recovery_required", False
+        if "move the cursor forward" in detail:
+            return "replay_forward_refused", False
+        if "negative" in detail:
+            return "invalid_from_uid", False
+        return "replay_failed", False
+    updated = store.get_mailbox(mailbox_id)
+    is_active = (
+        updated is not None
+        and updated.enabled
+        and not updated.operator_paused
+        and updated.epoch_block_reason is None
+        and updated.epoch_verification_token is None
+    )
+    return "mailbox_replayed", is_active
+
+
+def _delete_mailbox_live(store: Store, mailbox_id: str, *, confirm: str) -> str:
+    if confirm != "yes":
+        return "delete_confirmation_required"
+    if store.get_mailbox(mailbox_id) is None:
+        return "unknown_mailbox"
+    store.delete_mailbox(mailbox_id)
+    return "mailbox_deleted"
+
+
+def _render_status_page(
+    *,
+    csrf_token: str,
+    papra_state: str,
+    kreuzakt_state: str,
+    snapshot: dict[str, Any],
+    allowed_senders_count: int,
+    allowlist_paused: bool,
+) -> str:
+    orgs_by_id = snapshot["orgs_by_id"]
+    mb_status = snapshot["mb_status"]
+    job_counts = snapshot["job_counts"]
+    ledger = snapshot["ledger_summary"]
+    conflicts_count = snapshot["conflicts_count"]
+
+    service_cards = (
+        '<div class="grid">'
+        '<div class="card"><strong>Papra</strong><br>'
+        f"{_service_badge(papra_state)}</div>"
+        '<div class="card"><strong>Kreuzakt</strong><br>'
+        f"{_service_badge(kreuzakt_state)}</div>"
+        '<div class="card"><strong>Allowed Senders</strong><br>'
+        f"<span>{_esc(allowed_senders_count)} configured"
+        f"{' (ingestion paused)' if allowlist_paused else ''}</span></div>"
+        '<div class="card"><strong>Content Conflicts</strong><br>'
+        f"<span>{_esc(conflicts_count if conflicts_count is not None else 'unavailable')}</span>"
+        "</div>"
+        "</div>"
+    )
+
+    # Mailbox poll health table
+    if mb_status["configuration"] == "unavailable":
+        mb_section = (
+            '<div class="card">'
+            f"Unavailable: {_esc(mb_status.get('unavailable', 'unknown'))}"
+            "</div>"
+        )
+    elif not mb_status.get("mailboxes"):
+        mb_section = '<div class="card muted">No mailboxes configured.</div>'
+    else:
+        rows_html = []
+        for row in mb_status["mailboxes"]:
+            org = orgs_by_id.get(row["org_id"])
+            org_label = (
+                f"{org.name} ({org.papra_org_id})" if org is not None else row["org_id"]
+            )
+            rows_html.append(
+                "<tr>"
+                f"<td>{_esc(org_label)}</td>"
+                f"<td>{_esc(row['host'])}</td>"
+                f"<td>{_esc(row['username'])}</td>"
+                f"<td>{_poll_state_badge(row['state'])}</td>"
+                f"<td>{_esc(row['last_poll_at'] or '—')}</td>"
+                f"<td>{_esc(row['last_success_at'] or '—')}</td>"
+                f"<td>{_esc(row['consecutive_failures'])}</td>"
+                f"<td>{_esc(row['last_error'] or '—')}</td>"
+                "</tr>"
+            )
+        mb_section = (
+            "<table><thead><tr>"
+            "<th>Organisation</th><th>Host</th><th>Username</th><th>Poll State</th>"
+            "<th>Last Poll</th><th>Last Success</th><th>Failures</th><th>Last Error</th>"
+            f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table>"
+        )
+
+    # Queue counts table
+    job_rows = []
+    for kind in _JOB_KINDS:
+        counts = job_counts.get(kind, {})
+        cells = "".join(f"<td>{_esc(counts.get(st, 0))}</td>" for st in _JOB_STATUSES)
+        job_rows.append(f"<tr><td>{_esc(kind)}</td>{cells}</tr>")
+    jobs_table = (
+        "<table><thead><tr>"
+        "<th>Kind</th><th>Pending</th><th>Running</th><th>Done</th><th>Failed</th>"
+        f"</tr></thead><tbody>{''.join(job_rows)}</tbody></table>"
+    )
+
+    # Ledger summary
+    if ledger is None:
+        ledger_html = '<div class="card muted">Ledger statistics unavailable.</div>'
+    else:
+        ledger_html = (
+            '<div class="grid">'
+            f'<div class="card"><strong>References</strong><br>{_esc(ledger["references"])}</div>'
+            f'<div class="card"><strong>Indexed (current)</strong><br>'
+            f'{_esc(ledger["indexed_current"])}</div>'
+            f'<div class="card"><strong>Delivered</strong><br>{_esc(ledger["delivered"])}</div>'
+            f'<div class="card"><strong>Stale</strong><br>{_esc(ledger["stale"])}</div>'
+            f'<div class="card"><strong>Unledgered</strong><br>{_esc(ledger["unledgered"])}</div>'
+            f'<div class="card"><strong>Delivery Blocked</strong><br>'
+            f'{_esc(ledger["delivery_blocked"])}</div>'
+            "</div>"
+        )
+
+    content = (
+        "<h1>Status</h1>"
+        f"{service_cards}"
+        "<h2>Mailbox Poll Health</h2>"
+        f"{mb_section}"
+        "<h2>Job Queue</h2>"
+        f"{jobs_table}"
+        "<h2>Index Ledger</h2>"
+        f"{ledger_html}"
+    )
+    return _render_layout("Status", content, csrf_token=csrf_token, active="status")
+
+
+def _render_mailboxes_page(
+    *, csrf_token: str, snapshot: dict[str, Any], flash_code: str | None
+) -> str:
+    mailboxes = snapshot["mailboxes"]
+    orgs = snapshot["orgs"]
+    safe_by_id = snapshot["safe_by_id"]
+    orgs_by_id = {org.id: org for org in orgs}
+
+    if not mailboxes:
+        mb_table = '<div class="card muted">No mailboxes configured yet.</div>'
+    else:
+        rows = []
+        for mb in mailboxes:
+            safe = safe_by_id.get(mb.id, {})
+            org = orgs_by_id.get(mb.org_id)
+            org_label = f"{org.name} ({org.papra_org_id})" if org is not None else mb.org_id
+            state = safe.get("state", "paused" if mb.operator_paused else "unknown")
+            last_error = safe.get("last_error") or "—"
+
+            badges = [_poll_state_badge(state)]
+            if mb.operator_paused:
+                badges.append('<span class="badge badge-warn">operator_paused</span>')
+            if mb.epoch_block_reason or mb.epoch_verification_token:
+                badges.append('<span class="badge badge-err">epoch_blocked</span>')
+            if not _mailbox_has_boundary_or_history(mb):
+                badges.append('<span class="badge">unactivated</span>')
+
+            mb_path_id = _esc(quote(mb.id, safe=""))
+            csrf_input = f'<input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">'
+
+            action_forms = [
+                f'<form method="post" action="/mailboxes/{mb_path_id}/test">'
+                f"{csrf_input}<button type=\"submit\">Test</button></form>"
+            ]
+            if mailbox_activation_eligible(mb):
+                action_forms.append(
+                    f'<form method="post" action="/mailboxes/{mb_path_id}/activate">'
+                    f'{csrf_input}<button type="submit" class="primary">Activate</button></form>'
+                )
+            if mb.enabled and not mb.operator_paused:
+                action_forms.append(
+                    f'<form method="post" action="/mailboxes/{mb_path_id}/pause">'
+                    f"{csrf_input}<button type=\"submit\">Pause</button></form>"
+                )
+            elif _mailbox_has_boundary_or_history(mb):
+                action_forms.append(
+                    f'<form method="post" action="/mailboxes/{mb_path_id}/unpause">'
+                    f"{csrf_input}<button type=\"submit\">Unpause / Re-enable</button></form>"
+                )
+            if _mailbox_has_boundary_or_history(mb):
+                action_forms.append(
+                    f'<form method="post" action="/mailboxes/{mb_path_id}/replay">'
+                    f"{csrf_input}"
+                    '<input type="number" name="from_uid" min="0" placeholder="from UID" '
+                    'style="width:5.5rem">'
+                    '<label class="inline">'
+                    '<input type="checkbox" name="confirm_replay" value="yes">'
+                    "Confirm</label>"
+                    '<button type="submit">Replay</button></form>'
+                )
+            action_forms.append(
+                f'<form method="post" action="/mailboxes/{mb_path_id}/delete">'
+                f"{csrf_input}"
+                '<label class="inline"><input type="checkbox" name="confirm_delete" value="yes">'
+                "Confirm</label>"
+                '<button type="submit" class="danger">Delete</button></form>'
+            )
+
+            rows.append(
+                "<tr>"
+                f"<td><code>{_esc(mb.id)}</code></td>"
+                f"<td>{_esc(org_label)}</td>"
+                f"<td>{_esc(mb.host)}:{_esc(mb.port)}</td>"
+                f"<td>{_esc(mb.username)}</td>"
+                f"<td>{_esc(mb.ssl_mode)}</td>"
+                f"<td>{_esc(mb.poll_interval_s)}s</td>"
+                f"<td>{' '.join(badges)}</td>"
+                f"<td>{_esc(mb.last_seen_uid if mb.last_seen_uid is not None else '—')}</td>"
+                f"<td>{_esc(last_error)}</td>"
+                f'<td><div class="actions">{"".join(action_forms)}</div></td>'
+                "</tr>"
+            )
+        mb_table = (
+            "<table><thead><tr>"
+            "<th>ID</th><th>Organisation</th><th>Server</th><th>Username</th>"
+            "<th>SSL</th><th>Interval</th><th>Status</th><th>Last UID</th>"
+            "<th>Last Error</th><th>Actions</th>"
+            f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        )
+
+    org_options = ['<option value="">-- New Papra org below --</option>']
+    for org in orgs:
+        org_options.append(
+            f'<option value="{_esc(org.id)}">'
+            f"{_esc(org.name)} ({_esc(org.papra_org_id)})</option>"
+        )
+
+    ssl_options = "".join(
+        f'<option value="{_esc(mode)}">{_esc(mode)}</option>' for mode in VALID_SSL_MODES
+    )
+
+    if orgs:
+        orgs_list = (
+            "<ul>"
+            + "".join(
+                f"<li><strong>{_esc(o.name)}</strong> "
+                f"(<code>{_esc(o.papra_org_id)}</code>, local id <code>{_esc(o.id)}</code>)</li>"
+                for o in orgs
+            )
+            + "</ul>"
+        )
+    else:
+        orgs_list = '<p class="muted">No local organisations mapped yet.</p>'
+
+    create_form = (
+        '<div class="card">'
+        "<h2>Add Mailbox (Created Paused)</h2>"
+        '<form method="post" action="/mailboxes/create">'
+        f'<input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">'
+        '<div class="form-row">'
+        f'<label>Existing Organisation<select name="org_id">{"".join(org_options)}</select></label>'
+        '<label>Or Papra Org ID<input type="text" name="papra_org_id" placeholder="org_...">'
+        "</label>"
+        '<label>New Org Name<input type="text" name="org_name" placeholder="Accounting"></label>'
+        "</div>"
+        '<div class="form-row">'
+        '<label>IMAP Host<input type="text" name="host" required placeholder="imap.example.com">'
+        "</label>"
+        '<label>Port<input type="number" name="port" value="993" min="1" max="65535" required>'
+        "</label>"
+        '<label>Username<input type="text" name="username" required></label>'
+        '<label>Password<input type="password" name="password" required '
+        'autocomplete="new-password"></label>'
+        "</div>"
+        '<div class="form-row">'
+        f'<label>SSL Mode<select name="ssl_mode">{ssl_options}</select></label>'
+        '<label>Poll Interval (s)<input type="number" name="poll_interval_s" value="300" min="1">'
+        "</label>"
+        "</div>"
+        '<button type="submit" class="primary">Create Paused Mailbox</button>'
+        "</form>"
+        "</div>"
+    )
+
+    content = (
+        "<h1>Mailboxes</h1>"
+        f"{_render_flash(flash_code)}"
+        f"{mb_table}"
+        f"{create_form}"
+        '<div class="card"><h2>Known Organisations</h2>'
+        f"{orgs_list}</div>"
+    )
+    return _render_layout("Mailboxes", content, csrf_token=csrf_token, active="mailboxes")
+
+
+def build_dashboard_app(
+    config: Any,
+    store: Store,
+    *,
+    papra: Any = None,
+    kreuzakt: Any = None,
+    fail_delay_s: float = 1.0,
+    on_mailbox_active: Callable[[str], None] | None = None,
+    is_mailbox_polling: Callable[[str], bool] | None = None,
+) -> Starlette:
+    """Build the Starlette ASGI app for Slim Dashboard Part 1."""
+
+    def _current_session(request: Request) -> DashboardSession | None:
+        return verify_session_token(
+            request.cookies.get(SESSION_COOKIE_NAME), config.admin_password
+        )
+
+    def _require_get_session(
+        request: Request,
+    ) -> tuple[DashboardSession | None, RedirectResponse | None]:
+        session = _current_session(request)
+        if session is None:
+            return None, _redirect("/login")
+        return session, None
+
+    async def _require_post_session_and_csrf(
+        request: Request,
+    ) -> tuple[DashboardSession | None, dict[str, str] | None, PlainTextResponse | None]:
+        session = _current_session(request)
+        if session is None:
+            return None, None, PlainTextResponse(
+                "Unauthorized", status_code=401, headers={"Cache-Control": "no-store"}
+            )
+        form = await _parse_form(request)
+        if not verify_csrf_token(
+            session.session_id, form.get("csrf_token"), config.admin_password
+        ):
+            return None, None, PlainTextResponse(
+                "Forbidden", status_code=403, headers={"Cache-Control": "no-store"}
+            )
+        return session, form, None
+
+    # --- Probes (unauthenticated) --------------------------------------------
+
+    async def healthz(_request: Request) -> JSONResponse:
+        return _probe_json({"status": "ok"}, status_code=200)
+
+    async def readyz(_request: Request) -> JSONResponse:
+        try:
+            await asyncio.to_thread(store.get_generation)
+        except Exception:  # noqa: BLE001 - never leak store errors or secrets
+            return _probe_json({"status": "not_ready"}, status_code=503)
+        return _probe_json({"status": "ready"}, status_code=200)
+
+    # --- Auth routes ---------------------------------------------------------
+
+    def _login_html(*, error: bool = False) -> str:
+        banner = '<div class="flash flash-err">Invalid password.</div>' if error else ""
+        content = (
+            '<div class="card login-box">'
+            "<h1>Papra Suite Sign In</h1>"
+            f"{banner}"
+            '<form method="post" action="/login">'
+            '<label>Admin Password'
+            '<input type="password" name="password" required autofocus '
+            'autocomplete="current-password">'
+            "</label>"
+            '<p><button type="submit" class="primary">Sign in</button></p>'
+            "</form>"
+            "</div>"
+        )
+        return _render_layout("Sign In", content)
+
+    async def login_get(request: Request) -> HTMLResponse | RedirectResponse:
+        if _current_session(request) is not None:
+            return _redirect("/")
+        return _html_response(_login_html(error=False), status_code=200)
+
+    async def login_post(request: Request) -> HTMLResponse | RedirectResponse:
+        form = await _parse_form(request)
+        submitted = form.get("password", "")
+        if not verify_admin_password(submitted, config.admin_password):
+            if fail_delay_s > 0:
+                await asyncio.sleep(fail_delay_s)
+            return _html_response(_login_html(error=True), status_code=401)
+        token = create_session_token(config.admin_password)
+        response = _redirect("/")
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            max_age=SESSION_TTL_S,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=(request.url.scheme == "https"),
+        )
+        return response
+
+    async def logout_post(request: Request) -> PlainTextResponse | RedirectResponse:
+        _session, _form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        response = _redirect("/login")
+        response.delete_cookie(
+            key=SESSION_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=(request.url.scheme == "https"),
+        )
+        return response
+
+    # --- Authenticated pages -------------------------------------------------
+
+    async def status_get(request: Request) -> HTMLResponse | RedirectResponse:
+        session, redirect = _require_get_session(request)
+        if redirect is not None:
+            return redirect
+        assert session is not None
+        papra_state, kreuzakt_state, snapshot = await asyncio.gather(
+            _probe_papra(papra),
+            _probe_kreuzakt(kreuzakt),
+            asyncio.to_thread(_read_status_snapshot, store, config),
+        )
+        allowed = config.allowed_senders
+        allowed_count = len(allowed.addresses) + len(allowed.domains)
+        csrf = csrf_token_for(session.session_id, config.admin_password)
+        body = _render_status_page(
+            csrf_token=csrf,
+            papra_state=papra_state,
+            kreuzakt_state=kreuzakt_state,
+            snapshot=snapshot,
+            allowed_senders_count=allowed_count,
+            allowlist_paused=allowed.paused,
+        )
+        return _html_response(body, status_code=200)
+
+    async def mailboxes_get(request: Request) -> HTMLResponse | RedirectResponse:
+        session, redirect = _require_get_session(request)
+        if redirect is not None:
+            return redirect
+        assert session is not None
+        snapshot = await asyncio.to_thread(_read_mailboxes_snapshot, store, config)
+        csrf = csrf_token_for(session.session_id, config.admin_password)
+        flash_code = request.query_params.get("msg")
+        body = _render_mailboxes_page(
+            csrf_token=csrf, snapshot=snapshot, flash_code=flash_code
+        )
+        return _html_response(body, status_code=200)
+
+    async def mailboxes_create_post(request: Request) -> PlainTextResponse | RedirectResponse:
+        _session, form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        assert form is not None
+        org_id = form.get("org_id", "").strip() or None
+        papra_org_id = form.get("papra_org_id", "").strip() or None
+        org_name = form.get("org_name", "").strip() or None
+        host = form.get("host", "").strip()
+        username = form.get("username", "").strip()
+        # Preserve password verbatim (spaces/Unicode are valid IMAP credentials).
+        password = form.get("password", "")
+        ssl_mode = form.get("ssl_mode", "ssl").strip() or "ssl"
+        try:
+            port = int(form.get("port", "993").strip() or "993")
+            poll_interval_s = int(form.get("poll_interval_s", "300").strip() or "300")
+        except ValueError:
+            return _redirect("/mailboxes?msg=invalid_mailbox_fields")
+        try:
+            await mailbox_ops.onboard_mailbox(
+                store,
+                config,
+                host=host,
+                port=port,
+                username=username,
+                password=password,
+                ssl_mode=ssl_mode,
+                poll_interval_s=poll_interval_s,
+                org_id=org_id,
+                papra_org_id=papra_org_id,
+                org_name=org_name,
+            )
+            return _redirect("/mailboxes?msg=mailbox_created")
+        except mailbox_ops.OnboardingError as exc:
+            code = str(exc) if str(exc) in _ONBOARDING_ERROR_CODES else "create_failed"
+            return _redirect(f"/mailboxes?msg={code}")
+        except Exception:  # noqa: BLE001 - never leak secrets or tracebacks
+            return _redirect("/mailboxes?msg=create_failed")
+
+    async def mailbox_test_post(request: Request) -> PlainTextResponse | RedirectResponse:
+        _session, _form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        mailbox_id = request.path_params["mailbox_id"]
+        result = await asyncio.to_thread(
+            mailbox_ops.test_mailbox_connection, store, config, mailbox_id
+        )
+        if result.get("ok"):
+            code = "connection_ok"
+        elif result.get("error") == "unknown_mailbox":
+            code = "unknown_mailbox"
+        else:
+            code = "connection_failed"
+        return _redirect(f"/mailboxes?msg={code}")
+
+    async def mailbox_pause_post(request: Request) -> PlainTextResponse | RedirectResponse:
+        _session, _form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        mailbox_id = request.path_params["mailbox_id"]
+        code = await asyncio.to_thread(
+            _pause_mailbox_live,
+            store,
+            mailbox_id,
+            is_mailbox_polling=is_mailbox_polling,
+        )
+        return _redirect(f"/mailboxes?msg={code}")
+
+    async def mailbox_unpause_post(request: Request) -> PlainTextResponse | RedirectResponse:
+        _session, _form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        mailbox_id = request.path_params["mailbox_id"]
+        code = await asyncio.to_thread(_unpause_mailbox_live, store, mailbox_id)
+        if code == "mailbox_unpaused" and on_mailbox_active is not None:
+            on_mailbox_active(mailbox_id)
+        return _redirect(f"/mailboxes?msg={code}")
+
+    async def mailbox_activate_post(request: Request) -> PlainTextResponse | RedirectResponse:
+        _session, _form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        mailbox_id = request.path_params["mailbox_id"]
+        code = await asyncio.to_thread(_activate_mailbox_live, store, config, mailbox_id)
+        if code == "mailbox_activated" and on_mailbox_active is not None:
+            on_mailbox_active(mailbox_id)
+        return _redirect(f"/mailboxes?msg={code}")
+
+    async def mailbox_replay_post(request: Request) -> PlainTextResponse | RedirectResponse:
+        _session, form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        assert form is not None
+        mailbox_id = request.path_params["mailbox_id"]
+        code, should_activate = await asyncio.to_thread(
+            _replay_mailbox_live,
+            store,
+            mailbox_id,
+            confirm=form.get("confirm_replay", ""),
+            raw_from_uid=form.get("from_uid", ""),
+            is_mailbox_polling=is_mailbox_polling,
+        )
+        if should_activate and on_mailbox_active is not None:
+            on_mailbox_active(mailbox_id)
+        return _redirect(f"/mailboxes?msg={code}")
+
+    async def mailbox_delete_post(request: Request) -> PlainTextResponse | RedirectResponse:
+        _session, form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        assert form is not None
+        mailbox_id = request.path_params["mailbox_id"]
+        code = await asyncio.to_thread(
+            _delete_mailbox_live,
+            store,
+            mailbox_id,
+            confirm=form.get("confirm_delete", ""),
+        )
+        return _redirect(f"/mailboxes?msg={code}")
+
+    async def jobs_stub_get(request: Request) -> HTMLResponse | RedirectResponse:
+        session, redirect = _require_get_session(request)
+        if redirect is not None:
+            return redirect
+        assert session is not None
+        csrf = csrf_token_for(session.session_id, config.admin_password)
+        content = (
+            "<h1>Jobs &amp; Conflicts</h1>"
+            '<div class="card muted">Jobs &amp; Conflicts management is coming in Part 2.</div>'
+        )
+        return _html_response(
+            _render_layout("Jobs & Conflicts", content, csrf_token=csrf, active="jobs")
+        )
+
+    async def mcp_stub_get(request: Request) -> HTMLResponse | RedirectResponse:
+        session, redirect = _require_get_session(request)
+        if redirect is not None:
+            return redirect
+        assert session is not None
+        csrf = csrf_token_for(session.session_id, config.admin_password)
+        content = (
+            "<h1>MCP</h1>"
+            '<div class="card muted">MCP management is coming in Part 2.</div>'
+        )
+        return _html_response(
+            _render_layout("MCP", content, csrf_token=csrf, active="mcp")
+        )
+
+    routes = [
+        Route("/healthz", healthz, methods=["GET"]),
+        Route("/readyz", readyz, methods=["GET"]),
+        Route("/login", login_get, methods=["GET"]),
+        Route("/login", login_post, methods=["POST"]),
+        Route("/logout", logout_post, methods=["POST"]),
+        Route("/", status_get, methods=["GET"]),
+        Route("/mailboxes", mailboxes_get, methods=["GET"]),
+        Route("/mailboxes/create", mailboxes_create_post, methods=["POST"]),
+        Route("/mailboxes/{mailbox_id}/test", mailbox_test_post, methods=["POST"]),
+        Route("/mailboxes/{mailbox_id}/pause", mailbox_pause_post, methods=["POST"]),
+        Route("/mailboxes/{mailbox_id}/unpause", mailbox_unpause_post, methods=["POST"]),
+        Route("/mailboxes/{mailbox_id}/activate", mailbox_activate_post, methods=["POST"]),
+        Route("/mailboxes/{mailbox_id}/replay", mailbox_replay_post, methods=["POST"]),
+        Route("/mailboxes/{mailbox_id}/delete", mailbox_delete_post, methods=["POST"]),
+        Route("/jobs", jobs_stub_get, methods=["GET"]),
+        Route("/mcp", mcp_stub_get, methods=["GET"]),
+    ]
+    return Starlette(
+        debug=False,
+        routes=routes,
+        middleware=[Middleware(_SecurityHeadersMiddleware)],
+    )
+
+
+def dashboard_uvicorn_kwargs(config: Any) -> dict[str, Any]:
+    """Uvicorn settings for the dashboard listener: no access log, no proxy headers."""
+    return {
+        "host": config.dashboard_host,
+        "port": config.dashboard_port,
+        "log_config": None,
+        "access_log": False,
+        "proxy_headers": False,
+    }
+
+
+async def _serve_guarded(server: Any, host: str, port: int) -> None:
+    try:
+        await server.serve()
+    except SystemExit as exit_error:
+        raise DashboardListenerDied(
+            f"uvicorn refused to serve dashboard on {host}:{port} "
+            f"(exit code {exit_error.code})"
+        ) from exit_error
+
+
+async def run_dashboard_listener(
+    config: Any,
+    store: Store,
+    *,
+    papra: Any = None,
+    kreuzakt: Any = None,
+    stop: asyncio.Event | None = None,
+    on_mailbox_active: Callable[[str], None] | None = None,
+    is_mailbox_polling: Callable[[str], bool] | None = None,
+) -> None:
+    """Serve the dashboard app until `stop` is set, shutting uvicorn down cleanly."""
+    import uvicorn
+
+    app = build_dashboard_app(
+        config,
+        store,
+        papra=papra,
+        kreuzakt=kreuzakt,
+        on_mailbox_active=on_mailbox_active,
+        is_mailbox_polling=is_mailbox_polling,
+    )
+    kwargs = dashboard_uvicorn_kwargs(config)
+    server = uvicorn.Server(uvicorn.Config(app, **kwargs))
+    serving = asyncio.create_task(
+        _serve_guarded(server, kwargs["host"], kwargs["port"]),
+        name="dashboard-uvicorn",
+    )
+    logger.info("dashboard: starting on %s:%s", kwargs["host"], kwargs["port"])
+    stop_task = None
+    try:
+        watched: set[asyncio.Task[Any]] = {serving}
+        if stop is not None:
+            stop_task = asyncio.create_task(stop.wait(), name="dashboard-stop")
+            watched.add(stop_task)
+        done, _pending = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+        if serving in done:
+            error = serving.exception() if not serving.cancelled() else None
+            if not (stop is not None and stop.is_set()):
+                if error is not None:
+                    if isinstance(error, DashboardListenerDied):
+                        raise error
+                    detail = sanitize_event_text(str(error), limit=200)
+                    raise DashboardListenerDied(
+                        f"dashboard listener on {kwargs['host']}:{kwargs['port']} died: "
+                        f"{type(error).__name__}: {detail}"
+                    ) from error
+                raise DashboardListenerDied("dashboard listener stopped serving unexpectedly")
+            if error is not None:
+                logger.warning("dashboard: listener exited with error during shutdown: %s", error)
+    finally:
+        if stop_task is not None:
+            stop_task.cancel()
+            await asyncio.gather(stop_task, return_exceptions=True)
+        server.should_exit = True
+        if not serving.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(serving), timeout=10.0)
+            except (TimeoutError, asyncio.CancelledError):  # noqa: B039
+                serving.cancel()
+                await asyncio.gather(serving, return_exceptions=True)
+            except Exception:  # noqa: BLE001
+                logger.exception("dashboard: listener did not shut down cleanly")
+        elif not serving.cancelled():
+            serving.exception()

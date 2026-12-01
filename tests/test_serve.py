@@ -126,7 +126,7 @@ async def test_serve_logs_unexpected_task_exit(tmp_path, monkeypatch, caplog):
     store.create_mailbox(org_id=org_id, host="127.0.0.1", port=1,
                          username="u", password="p", poll_interval_s=3600)
 
-    async def dying_poll_loop(store, papra, mailbox, allowlist):
+    async def dying_poll_loop(store, papra, mailbox, allowlist, polling_active=None):
         raise RuntimeError("died fast")  # the long-lived task dies immediately
 
     monkeypatch.setattr(pipeline_mod, "_poll_loop", dying_poll_loop)

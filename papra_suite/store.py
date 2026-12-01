@@ -1622,6 +1622,38 @@ class Store:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM mailboxes WHERE id = ?", (mailbox_id,))
 
+    def set_mailbox_operator_paused(self, mailbox_id: str, paused: bool) -> bool:
+        """Pause or unpause a mailbox without bypassing the activation boundary.
+
+        Pausing sets operator_paused=1 and enabled=0 while refusing rows with
+        an armed epoch_verification_token so an in-flight verification CAS
+        cannot be broken. Unpausing allows mailboxes that have a persisted
+        activation boundary (activation_uidvalidity and activation_uid_next)
+        or prior poll history (uidvalidity, last_seen_uid, or last_poll_at),
+        resets consecutive_failures=0, and refuses epoch-blocked or
+        never-activated rows.
+        """
+        with self._lock, self._conn:
+            if paused:
+                cursor = self._conn.execute(
+                    "UPDATE mailboxes SET operator_paused = 1, enabled = 0 "
+                    "WHERE id = ? AND epoch_verification_token IS NULL",
+                    (mailbox_id,),
+                )
+                return cursor.rowcount == 1
+            cursor = self._conn.execute(
+                "UPDATE mailboxes SET operator_paused = 0, enabled = 1, "
+                "consecutive_failures = 0 "
+                "WHERE id = ? "
+                "AND ((activation_uidvalidity IS NOT NULL AND activation_uid_next IS NOT NULL) "
+                "     OR uidvalidity IS NOT NULL "
+                "     OR last_seen_uid IS NOT NULL "
+                "     OR last_poll_at IS NOT NULL) "
+                "AND epoch_block_reason IS NULL AND epoch_verification_token IS NULL",
+                (mailbox_id,),
+            )
+            return cursor.rowcount == 1
+
     def activate_mailbox_boundary(self, expected: Mailbox, *, uidvalidity: str,
                                   uid_next: int) -> bool:
         """One atomic, one-time CAS; never overwrite a changed snapshot or poll history.
@@ -2782,6 +2814,16 @@ class Store:
                 (bounded,),
             ).fetchall()
         return [_row_to_ledger_ref(row) for row in rows]
+
+    def ledger_count_content_conflicts(self) -> int:
+        """Exact SQL count of live references with an unresolved content conflict."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM index_ledger"
+                " WHERE deleted_at IS NULL AND content_protected = 0"
+                " AND content_conflict_at IS NOT NULL"
+            ).fetchone()
+        return int(row[0])
 
     def ledger_resolve_content_keep_papra(
         self, papra_org_id: str, papra_document_id: str,

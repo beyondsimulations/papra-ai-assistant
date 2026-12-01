@@ -371,7 +371,9 @@ async def run_title_job(papra: PapraClient, title_llm: LLMClient, job: Job, *,
     await papra.update_document(job.papra_org_id, job.document_id, name=title)
 
 
-def _listener_death(name: str, error: BaseException | None) -> BaseException:
+def _listener_death(
+    name: str, error: BaseException | None, *, error_cls: type[BaseException] | None = None
+) -> BaseException:
     """One line naming the dead task and its cause, whatever shape the death took.
 
     `asyncio.run` prints a traceback for whatever is raised here; this is the sentence an operator
@@ -380,9 +382,10 @@ def _listener_death(name: str, error: BaseException | None) -> BaseException:
     from papra_suite.mcp_server import McpListenerDied
     from papra_suite.store import sanitize_event_text
 
+    death_type = McpListenerDied if error_cls is None else error_cls
     detail = ("exited without an error and without being asked to stop" if error is None
               else f"{type(error).__name__}: {sanitize_event_text(str(error), limit=200)}")
-    return McpListenerDied(" ".join(f"task {name} died: {detail}".split()))
+    return death_type(" ".join(f"task {name} died: {detail}".split()))
 
 
 async def serve(config, *, stop: asyncio.Event | None = None,
@@ -462,11 +465,56 @@ async def serve(config, *, stop: asyncio.Event | None = None,
         kreuzakt = KreuzaktClient(config.kreuzakt_base_url)
         built_clients.append(kreuzakt)
 
-    tasks = []
+    tasks: list[asyncio.Task] = []
+    poll_tasks: dict[str, asyncio.Task] = {}
+    polling_active: set[str] = set()
+    fatal: list[BaseException] = []
+    reaping = False
+
+    def _supervise(task: asyncio.Task, name: str) -> None:
+        """Log a long-lived task's exit, loudly only when it is NOT designed.
+
+        A task that RAISED is a real crash: ERROR "exited unexpectedly".
+        A task that returned CLEANLY exited by design (a 3-strike-disabled
+        or runtime-deleted mailbox stops its poll loop normally): INFO,
+        not a false crash alarm in the log stream.
+        """
+        def _on_done(done: asyncio.Task) -> None:
+            if done.cancelled():
+                return  # expected shutdown path
+            error = done.exception()
+            if error is not None:
+                logger.error("task %s exited unexpectedly: %s", name, error)
+            else:
+                logger.info("task %s exited", name)
+        task.add_done_callback(_on_done)
+
+    def ensure_mailbox_poller(mailbox_id: str) -> None:
+        """Start a poll loop for an active mailbox if one is not already running."""
+        if reaping or stop.is_set():
+            return
+        existing = poll_tasks.get(mailbox_id)
+        if existing is not None and not existing.done():
+            return
+        mailbox = store.get_mailbox(mailbox_id)
+        if (
+            mailbox is None
+            or not mailbox.enabled
+            or getattr(mailbox, "operator_paused", False)
+            or getattr(mailbox, "epoch_block_reason", None)
+            or getattr(mailbox, "epoch_verification_token", None)
+        ):
+            return
+        task = asyncio.create_task(
+            _poll_loop(store, papra, mailbox, allowlist=config.allowed_senders,
+                       polling_active=polling_active),
+            name=f"poll:{mailbox.id}",
+        )
+        _supervise(task, task.get_name())
+        poll_tasks[mailbox.id] = task
+
     for mailbox in store.list_mailboxes(enabled_only=True):
-        tasks.append(asyncio.create_task(
-            _poll_loop(store, papra, mailbox, allowlist=config.allowed_senders),
-            name=f"poll:{mailbox.id}"))
+        ensure_mailbox_poller(mailbox.id)
     if config.legacy_workers:
         # With the legacy writers switched off these loops are what keeps claiming from a
         # queue nobody is filling any more, and a drain is only provable when the loops are
@@ -531,38 +579,32 @@ async def serve(config, *, stop: asyncio.Event | None = None,
                     "tokens are minted with `papra-suite mcp-token --create` either way",
                     mcp_server.MCP_ENABLED_SETTING)
 
-    def _supervise(task: asyncio.Task, name: str) -> None:
-        """Log a long-lived task's exit, loudly only when it is NOT designed.
+    dashboard_task = None
+    dashboard_error_cls = None
+    if getattr(config, "dashboard_enabled", False):
+        from papra_suite import dashboard
 
-        A task that RAISED is a real crash: ERROR "exited unexpectedly".
-        A task that returned CLEANLY exited by design (a 3-strike-disabled
-        or runtime-deleted mailbox stops its poll loop normally): INFO,
-        not a false crash alarm in the log stream.
-        """
-        def _on_done(done: asyncio.Task) -> None:
-            if done.cancelled():
-                return  # expected shutdown path
-            error = done.exception()
-            if error is not None:
-                logger.error("task %s exited unexpectedly: %s", name, error)
-            else:
-                logger.info("task %s exited", name)
-        task.add_done_callback(_on_done)
+        dashboard_error_cls = dashboard.DashboardListenerDied
+        dashboard_task = asyncio.create_task(
+            dashboard.run_dashboard_listener(
+                config, store, papra=papra, kreuzakt=kreuzakt, stop=stop,
+                on_mailbox_active=ensure_mailbox_poller,
+                is_mailbox_polling=lambda mid: mid in polling_active),
+            name="dashboard")
+        tasks.append(dashboard_task)
 
+    watched_listeners = {task for task in (listener_task, dashboard_task) if task is not None}
     for task in tasks:
-        if task is not listener_task:
+        if task not in watched_listeners:
             _supervise(task, task.get_name())
 
-    fatal: list[BaseException] = []
-    reaping = False
-
-    def _watch_listener(task: asyncio.Task) -> None:
+    def _watch_listener(task: asyncio.Task, *, error_cls: type[BaseException]) -> None:
         """The listener's death ends the process; every other hosted task only logs.
 
         A dead port beside a live `serve` is invisible from outside: `check` still prints
         `mcp: enabled`, the app's own health endpoint still answers, and a container that eventually
         stops with exit 0 cannot be restarted by a `restart: on-failure` policy. So the listener's
-        exit — raised OR returned — becomes `McpListenerDied`, reaped below and raised after the
+        exit — raised OR returned — becomes `error_cls`, reaped below and raised after the
         other tasks have been cancelled. The one exit that is not a death is a clean return after a
         shutdown somebody else asked for.
         """
@@ -572,27 +614,29 @@ async def serve(config, *, stop: asyncio.Event | None = None,
                 # cancelled itself, or let a `CancelledError` escape, is the same dead port with a
                 # quieter traceback, so `reaping` — not the cancellation — says who asked.
                 if not reaping:
-                    fatal.append(mcp_server.McpListenerDied(
+                    fatal.append(error_cls(
                         f"task {done.get_name()} was cancelled although nothing had asked it to"
                         " stop"))
                     logger.error("%s", fatal[-1])
                     stop.set()
                 return
             error = done.exception()
-            # A raised exit is ALWAYS a death. `run_mcp_listener` sets `stop` itself on the way
+            # A raised exit is ALWAYS a death. A listener may set `stop` itself on the way
             # out — that is how it brings the process down — so the flag cannot tell a requested
             # shutdown from the listener's own failure; only the exception can. One clean return is
             # not fatal: the listener saw a shutdown that somebody else asked for.
             if error is None and stop.is_set():
                 logger.info("task %s exited", done.get_name())
                 return
-            fatal.append(_listener_death(done.get_name(), error))
+            fatal.append(_listener_death(done.get_name(), error, error_cls=error_cls))
             logger.error("%s", fatal[-1])
             stop.set()
         task.add_done_callback(_on_done)
 
     if listener_task is not None:
-        _watch_listener(listener_task)
+        _watch_listener(listener_task, error_cls=mcp_server.McpListenerDied)
+    if dashboard_task is not None and dashboard_error_cls is not None:
+        _watch_listener(dashboard_task, error_cls=dashboard_error_cls)
 
     stop_waiter = asyncio.create_task(stop.wait())
     try:
@@ -602,9 +646,10 @@ async def serve(config, *, stop: asyncio.Event | None = None,
         # gather below: everything cancelled from here on is the parent's own cleanup.
         reaping = True
         stop_waiter.cancel()
-        for task in tasks:
+        all_tasks = list(dict.fromkeys([*tasks, *poll_tasks.values()]))
+        for task in all_tasks:
             task.cancel()
-        await asyncio.gather(stop_waiter, *tasks, return_exceptions=True)
+        await asyncio.gather(stop_waiter, *all_tasks, return_exceptions=True)
         for client in built_clients:
             try:
                 await client.aclose()
@@ -675,7 +720,8 @@ def _sync_settings_from_config(store: Store, config) -> None:
 
 
 async def _poll_loop(store: Store, papra: PapraClient, mailbox, *,
-                 allowlist: AllowList) -> None:
+                 allowlist: AllowList,
+                 polling_active: set[str] | None = None) -> None:
     from papra_suite.mail import poll_mailbox_once
 
     # The loop owns no shared resource any more: the subject filter's killable
@@ -698,8 +744,14 @@ async def _poll_loop(store: Store, papra: PapraClient, mailbox, *,
                 break
             org = store.get_org(mailbox.org_id)
             if org is not None:
-                await poll_mailbox_once(store, papra, mailbox, org,
-                                    allowlist=allowlist)
+                if polling_active is not None:
+                    polling_active.add(mailbox.id)
+                try:
+                    await poll_mailbox_once(store, papra, mailbox, org,
+                                        allowlist=allowlist)
+                finally:
+                    if polling_active is not None:
+                        polling_active.discard(mailbox.id)
             else:
                 logger.info("poll loop: org %s for mailbox %s not found; skipping",
                             mailbox.org_id, mailbox.id)
