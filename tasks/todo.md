@@ -17,7 +17,7 @@ Every code slice follows `.pi/skills/papra-loop/SKILL.md`: test-first `worker`, 
 - [x] **15–16 (Q5c)**: Hide trashed Papra documents immediately in MCP search/reads; delete Kreuzakt index entries immediately on confirmed permanent Papra deletion (never on failed/incomplete listings).
 - [x] **17–19 (Q8a, Q10a)**: Make legacy `LLM_*` / `OCR_MODEL` / `TITLE_MODEL` env vars optional when `PAPRA_LEGACY_WORKERS=false`; drop write-only SQLite `RingBufferHandler` (use `docker logs`).
 - [x] **20–21 (Slim Dashboard Part 1 — Q7a, Q8a)**: Server-rendered HTML + minimal CSS, loopback bind behind `tailscale serve`, `ADMIN_PASSWORD` + signed cookie + CSRF; **Status** and **Mailboxes** pages.
-- [ ] **22–25 (Slim Dashboard Part 2)**: **Jobs & Conflicts** (targeted retry, explicit Keep/Replace) and **MCP** (device token CRUD/revoke, allowed orgs) pages.
+- [x] **22–25 (Slim Dashboard Part 2)**: **Jobs & Conflicts** (targeted retry, explicit Keep/Replace) and **MCP** (device token CRUD/revoke, allowed orgs) pages.
 - [ ] **26–33 (Packaging, Runtime, Ops & CI — Q6a, Q11a)**: Installable CLI (`pyproject.toml`), non-root `Dockerfile` + `.dockerignore` pinned to `requirements-prod.lock.txt`, readiness endpoint + graceful shutdown releasing `DATA_DIR` lock, `compose.production.yml` + `.env.production.example` (Bifrost-ready), concise Atlas deployment/backup (`VACUUM INTO`) / Uptime Kuma runbook, and `.github/workflows/ci.yml`.
 
 ## Operator Pre-Launch Checks (Manual on Atlas)

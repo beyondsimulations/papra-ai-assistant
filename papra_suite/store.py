@@ -781,6 +781,10 @@ class JobAlreadyQueuedError(ValueError):
     """
 
 
+class JobNotFailedError(ValueError):
+    """The named row is not in `failed` status when a failed-only reset was requested."""
+
+
 class Store:
     def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         if not read_only:
@@ -1350,7 +1354,7 @@ class Store:
                     (attempts, error, next_at, now, job_id),
                 )
 
-    def reset_job(self, job_id: str) -> None:
+    def reset_job(self, job_id: str, *, failed_only: bool = False) -> None:
         """Put a settled job back at the front of the queue.
 
         Since migration 004 a terminal row no longer *blocks* anything: asking for the
@@ -1363,6 +1367,10 @@ class Store:
         already has a live row would violate the partial unique index, so SQLite would
         raise `IntegrityError` out of a CLI command; the honest answer is that the work
         is already queued, in words, with the rows left untouched.
+
+        When `failed_only=True`, the status guard is enforced atomically inside SQLite's
+        write lock (`WHERE id = ? AND status = 'failed'`), raising `JobNotFailedError` if
+        the row is not currently failed.
         """
         with self._lock, self._conn:
             row = self._conn.execute(
@@ -1371,6 +1379,10 @@ class Store:
             ).fetchone()
             if row is None:
                 raise ValueError(f"unknown job: {job_id}")
+            if failed_only and row["status"] != "failed":
+                raise JobNotFailedError(
+                    f"job {job_id}: status is {row['status']!r}, not 'failed'"
+                )
             live = self._conn.execute(
                 f"SELECT id FROM jobs WHERE kind = ? AND papra_org_id = ?"
                 f" AND document_id = ? AND content_hash = ? AND id != ?"
@@ -1388,15 +1400,24 @@ class Store:
             # and this statement, and a reset that lands then puts a second claimer on a document
             # somebody is uploading. The condition is evaluated where SQLite holds the write lock,
             # so the rowcount is the only answer that can be trusted.
-            moved = self._conn.execute(
-                "UPDATE jobs SET status = 'pending', attempts = 0, error = NULL, "
-                "next_attempt_at = ?, updated_at = ? WHERE id = ? AND status != 'running'",
-                (_now(), _now(), job_id),
-            )
-            if moved.rowcount != 1:
-                # The row was claimed between the read above and this statement; the same refusal,
-                # decided where SQLite holds the write lock.
-                raise JobIsRunningError(f"job {job_id}: it is running, a worker is holding it")
+            if failed_only:
+                moved = self._conn.execute(
+                    "UPDATE jobs SET status = 'pending', attempts = 0, error = NULL, "
+                    "next_attempt_at = ?, updated_at = ? WHERE id = ? AND status = 'failed'",
+                    (_now(), _now(), job_id),
+                )
+                if moved.rowcount != 1:
+                    raise JobNotFailedError(f"job {job_id}: status is no longer 'failed'")
+            else:
+                moved = self._conn.execute(
+                    "UPDATE jobs SET status = 'pending', attempts = 0, error = NULL, "
+                    "next_attempt_at = ?, updated_at = ? WHERE id = ? AND status != 'running'",
+                    (_now(), _now(), job_id),
+                )
+                if moved.rowcount != 1:
+                    # The row was claimed between the read above and this statement; the same
+                    # refusal, decided where SQLite holds the write lock.
+                    raise JobIsRunningError(f"job {job_id}: it is running, a worker is holding it")
 
     def list_jobs(self, *, kind: str | None = None, status: str | None = None,
                   document_id: str | None = None, limit: int = 100) -> list[Job]:

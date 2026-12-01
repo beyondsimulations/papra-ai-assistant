@@ -1,10 +1,11 @@
-"""Slim Dashboard Part 1: Starlette + stdlib operator UI, auth, CSRF, health probes."""
+"""Slim Dashboard: Starlette + stdlib operator UI, auth, CSRF, health probes, ops."""
 
 from __future__ import annotations
 
 import asyncio
 import html
 import logging
+import sqlite3
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import parse_qs, quote
@@ -17,7 +18,7 @@ from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, R
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from papra_suite import mailbox_health, mailbox_ops
+from papra_suite import dashboard_ops, mailbox_health, mailbox_ops
 from papra_suite.dashboard_auth import (
     SECURITY_HEADERS,
     SESSION_COOKIE_NAME,
@@ -84,6 +85,7 @@ _FLASH_MESSAGES: dict[str, tuple[str, str]] = {
     ),
     "organisation_access_failed": ("err", "Could not verify access to the Papra organisation."),
     "create_failed": ("err", "Could not create mailbox."),
+    **dashboard_ops.PART2_FLASH_MESSAGES,
 }
 
 _ONBOARDING_ERROR_CODES = frozenset({
@@ -140,6 +142,8 @@ label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; 
 label.inline { flex-direction: row; align-items: center; gap: 0.3rem; font-weight: 400; }
 .login-box { max-width: 380px; margin: 4rem auto; }
 .muted { color: #64748b; font-size: 0.85rem; }
+pre { overflow-x: auto; background: #0f172a; color: #f8fafc; padding: 0.6rem; border-radius: 4px;
+      margin: 0.5rem 0 0; }
 """
 
 
@@ -199,15 +203,24 @@ def _probe_json(payload: dict[str, str], *, status_code: int = 200) -> JSONRespo
     )
 
 
-async def _parse_form(request: Request) -> dict[str, str]:
+async def _parse_form_multi(request: Request) -> dict[str, list[str]]:
     chunks = bytearray()
     async for chunk in request.stream():
         chunks.extend(chunk)
         if len(chunks) > _MAX_FORM_BYTES:
             return {}
     raw = bytes(chunks).decode("utf-8", errors="replace")
-    parsed = parse_qs(raw, keep_blank_values=True)
+    return parse_qs(raw, keep_blank_values=True)
+
+
+async def _parse_form(request: Request) -> dict[str, str]:
+    parsed = await _parse_form_multi(request)
     return {key: values[0] for key, values in parsed.items() if values}
+
+
+def _form_single(form: dict[str, list[str]], key: str, default: str = "") -> str:
+    values = form.get(key)
+    return values[0] if values else default
 
 
 def _render_layout(
@@ -755,22 +768,34 @@ def build_dashboard_app(
             return None, _redirect("/login")
         return session, None
 
-    async def _require_post_session_and_csrf(
+    async def _require_post_session_and_csrf_multi(
         request: Request,
-    ) -> tuple[DashboardSession | None, dict[str, str] | None, PlainTextResponse | None]:
+    ) -> tuple[DashboardSession | None, dict[str, list[str]] | None, PlainTextResponse | None]:
         session = _current_session(request)
         if session is None:
             return None, None, PlainTextResponse(
                 "Unauthorized", status_code=401, headers={"Cache-Control": "no-store"}
             )
-        form = await _parse_form(request)
+        form = await _parse_form_multi(request)
+        csrf_vals = form.get("csrf_token")
+        submitted_csrf = csrf_vals[0] if csrf_vals and len(csrf_vals) == 1 else None
         if not verify_csrf_token(
-            session.session_id, form.get("csrf_token"), config.admin_password
+            session.session_id, submitted_csrf, config.admin_password
         ):
             return None, None, PlainTextResponse(
                 "Forbidden", status_code=403, headers={"Cache-Control": "no-store"}
             )
         return session, form, None
+
+    async def _require_post_session_and_csrf(
+        request: Request,
+    ) -> tuple[DashboardSession | None, dict[str, str] | None, PlainTextResponse | None]:
+        session, multi, err = await _require_post_session_and_csrf_multi(request)
+        if err is not None:
+            return None, None, err
+        assert multi is not None
+        flat = {key: values[0] for key, values in multi.items() if values}
+        return session, flat, None
 
     # --- Probes (unauthenticated) --------------------------------------------
 
@@ -1000,33 +1025,121 @@ def build_dashboard_app(
         )
         return _redirect(f"/mailboxes?msg={code}")
 
-    async def jobs_stub_get(request: Request) -> HTMLResponse | RedirectResponse:
+    async def jobs_get(request: Request) -> HTMLResponse | RedirectResponse:
         session, redirect = _require_get_session(request)
         if redirect is not None:
             return redirect
         assert session is not None
+        snapshot = await asyncio.to_thread(
+            dashboard_ops.read_jobs_snapshot, store, config
+        )
         csrf = csrf_token_for(session.session_id, config.admin_password)
-        content = (
-            "<h1>Jobs &amp; Conflicts</h1>"
-            '<div class="card muted">Jobs &amp; Conflicts management is coming in Part 2.</div>'
+        flash_html = _render_flash(request.query_params.get("msg"))
+        content = dashboard_ops.render_jobs_content(
+            csrf_token=csrf, snapshot=snapshot, flash_html=flash_html
         )
         return _html_response(
             _render_layout("Jobs & Conflicts", content, csrf_token=csrf, active="jobs")
         )
 
-    async def mcp_stub_get(request: Request) -> HTMLResponse | RedirectResponse:
+    async def job_retry_post(request: Request) -> PlainTextResponse | RedirectResponse:
+        _session, _form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        job_id = request.path_params["job_id"]
+        code = await asyncio.to_thread(dashboard_ops.retry_failed_job, store, job_id)
+        return _redirect(f"/jobs?msg={code}")
+
+    async def conflicts_resolve_post(
+        request: Request,
+    ) -> PlainTextResponse | RedirectResponse:
+        _session, form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        assert form is not None
+        code = await dashboard_ops.resolve_conflict_action(
+            store,
+            papra=papra,
+            kreuzakt=kreuzakt,
+            papra_org_id=form.get("papra_org_id", ""),
+            papra_document_id=form.get("papra_document_id", ""),
+            action=form.get("action", ""),
+            confirm_replace=form.get("confirm_replace", ""),
+        )
+        return _redirect(f"/jobs?msg={code}")
+
+    async def mcp_get(request: Request) -> HTMLResponse | RedirectResponse:
         session, redirect = _require_get_session(request)
         if redirect is not None:
             return redirect
         assert session is not None
+        snapshot = await asyncio.to_thread(
+            dashboard_ops.read_mcp_snapshot, store, config
+        )
         csrf = csrf_token_for(session.session_id, config.admin_password)
-        content = (
-            "<h1>MCP</h1>"
-            '<div class="card muted">MCP management is coming in Part 2.</div>'
+        flash_html = _render_flash(request.query_params.get("msg"))
+        content = dashboard_ops.render_mcp_content(
+            csrf_token=csrf, snapshot=snapshot, flash_html=flash_html
         )
         return _html_response(
             _render_layout("MCP", content, csrf_token=csrf, active="mcp")
         )
+
+    async def mcp_token_create_post(
+        request: Request,
+    ) -> HTMLResponse | PlainTextResponse | RedirectResponse:
+        session, form, err = await _require_post_session_and_csrf_multi(request)
+        if err is not None:
+            return err
+        assert session is not None and form is not None
+        label = _form_single(form, "label")
+        scope_all = _form_single(form, "scope_all") == "yes"
+        org_ids = list(form.get("org_ids", []))
+        raw_token, err_code = await asyncio.to_thread(
+            dashboard_ops.mint_mcp_token,
+            store,
+            label=label,
+            org_ids=org_ids,
+            scope_all=scope_all,
+        )
+        if err_code is not None or raw_token is None:
+            return _redirect(f"/mcp?msg={err_code or 'token_invalid'}")
+        # Security critical: render plaintext token once in a 200 no-store response;
+        # never put it in a redirect Location header or query string, and never
+        # orphan the minted credential if the post-mint read hits a transient error.
+        try:
+            snapshot = await asyncio.to_thread(
+                dashboard_ops.read_mcp_snapshot, store, config
+            )
+        except sqlite3.Error:
+            snapshot = dashboard_ops.fallback_mcp_snapshot(config)
+        csrf = csrf_token_for(session.session_id, config.admin_password)
+        content = dashboard_ops.render_mcp_content(
+            csrf_token=csrf,
+            snapshot=snapshot,
+            flash_html="",
+            minted_token=raw_token,
+            minted_label=label.strip(),
+        )
+        return _html_response(
+            _render_layout("MCP", content, csrf_token=csrf, active="mcp"),
+            status_code=200,
+        )
+
+    async def mcp_token_revoke_post(
+        request: Request,
+    ) -> PlainTextResponse | RedirectResponse:
+        _session, form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        assert form is not None
+        code = await asyncio.to_thread(
+            dashboard_ops.revoke_mcp_token,
+            store,
+            label=form.get("label", ""),
+            confirm_revoke=form.get("confirm_revoke", ""),
+        )
+        return _redirect(f"/mcp?msg={code}")
 
     routes = [
         Route("/healthz", healthz, methods=["GET"]),
@@ -1043,8 +1156,12 @@ def build_dashboard_app(
         Route("/mailboxes/{mailbox_id}/activate", mailbox_activate_post, methods=["POST"]),
         Route("/mailboxes/{mailbox_id}/replay", mailbox_replay_post, methods=["POST"]),
         Route("/mailboxes/{mailbox_id}/delete", mailbox_delete_post, methods=["POST"]),
-        Route("/jobs", jobs_stub_get, methods=["GET"]),
-        Route("/mcp", mcp_stub_get, methods=["GET"]),
+        Route("/jobs", jobs_get, methods=["GET"]),
+        Route("/jobs/{job_id}/retry", job_retry_post, methods=["POST"]),
+        Route("/conflicts/resolve", conflicts_resolve_post, methods=["POST"]),
+        Route("/mcp", mcp_get, methods=["GET"]),
+        Route("/mcp/tokens/create", mcp_token_create_post, methods=["POST"]),
+        Route("/mcp/tokens/revoke", mcp_token_revoke_post, methods=["POST"]),
     ]
     return Starlette(
         debug=False,
