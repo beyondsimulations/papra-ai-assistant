@@ -52,8 +52,9 @@ _DOMAIN_ENTRY = re.compile(
 # encoded word anywhere in the address simply fails the strict shape below.
 # Display names are never decoded: they carry no authorization weight.
 _ENCODED_WORD = re.compile(r"=\?", re.IGNORECASE)
+_ATEXT = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
 _STRICT_ADDRESS = re.compile(
-    r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    rf"^{_ATEXT}(?:\.{_ATEXT})*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$"
 )
 

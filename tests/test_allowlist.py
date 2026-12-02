@@ -57,9 +57,32 @@ class TestParseAllowList:
         assert al.permits_sender("tobi+invoices@example.com") is DENY_SENDER
 
     def test_rejects_entries_that_cannot_be_an_identity(self):
-        for bad in ("a@b@c.com", "a b@c.com", "@", "a@", ".com"):
+        for bad in (
+            "a@b@c.com",
+            "a b@c.com",
+            "@",
+            "a@",
+            ".com",
+            ".a@example.com",
+            "a.@example.com",
+            "a..b@example.com",
+            ".@example.com",
+        ):
             with pytest.raises(ConfigError):
                 parse_allowlist(bad)
+
+    def test_dotted_local_part_is_accepted_in_allowlist_and_headers(self):
+        al = parse_allowlist("First.Last@Example.DE, a.b.c@example.org")
+        assert al.addresses == frozenset({"first.last@example.de", "a.b.c@example.org"})
+        assert parse_from_header("First.Last@Example.DE") == "first.last@example.de"
+        assert (
+            parse_from_header("First Last <first.last@example.de>")
+            == "first.last@example.de"
+        )
+        assert al.verdict_for_header("First Last <first.last@example.de>") is PERMISSION
+        assert parse_from_header(".leading@example.de") is None
+        assert parse_from_header("trailing.@example.de") is None
+        assert parse_from_header("double..dot@example.de") is None
 
 
 class TestSenderExtraction:
