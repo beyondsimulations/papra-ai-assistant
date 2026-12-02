@@ -44,8 +44,8 @@ services:
     volumes:
       - suite-data:/app/data
     ports:
-      - "127.0.0.1:8080:8080"
-      - "127.0.0.1:8765:8765"
+      - "127.0.0.1:${DASHBOARD_HOST_PORT:-8080}:8080"
+      - "127.0.0.1:${MCP_HOST_PORT:-8765}:8765"
     networks: [indexnet, papra]
 
   # Kreuzakt has NO authentication: never add a `ports:` key and keep it on

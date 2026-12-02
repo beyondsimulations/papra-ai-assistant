@@ -295,7 +295,10 @@ def test_compose_production_contract_and_isolation():
     assert suite_env["SWEEP_INTERVAL_S"] == "${SWEEP_INTERVAL_S:-0}"
 
     suite_ports = _extract_yaml_list(suite_block, "ports", indent=4)
-    assert suite_ports == ["127.0.0.1:8080:8080", "127.0.0.1:8765:8765"]
+    assert suite_ports == [
+        "127.0.0.1:${DASHBOARD_HOST_PORT:-8080}:8080",
+        "127.0.0.1:${MCP_HOST_PORT:-8765}:8765",
+    ]
     assert all(p.startswith("127.0.0.1:") for p in suite_ports)
 
     suite_volumes = _extract_yaml_list(suite_block, "volumes", indent=4)
@@ -344,6 +347,8 @@ def test_env_production_example_and_compose_load_cleanly_through_load_config():
     assert not missing, f".env.production.example missing variables from compose: {sorted(missing)}"
     assert "DOCUMENTS_CONTENT_EXTRACTION_ENABLED=false" in env_example
     assert env_values["PAPRA_MCP_URL"] == "https://atlas.example.ts.net:8765"
+    assert env_values["DASHBOARD_HOST_PORT"] == "8080"
+    assert env_values["MCP_HOST_PORT"] == "8765"
     assert "PAPRA_PUBLIC_URL" in env_values
     assert env_values["SWEEP_INTERVAL_S"] == "0"
     assert "421" in env_example
