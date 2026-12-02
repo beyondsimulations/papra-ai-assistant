@@ -55,7 +55,7 @@ def test_no_hardcoded_origin_constant_in_package():
     for path in sorted(package_dir.glob('*.py')):
         source = path.read_text(encoding='utf-8')
         assert not re.search(r'(?<!PAPRA_)APPROVED_MODEL_ORIGIN\b', source), path.name
-        assert 'snowy-byzantine' not in source, path.name
+        assert '.ts.net' not in source, path.name
 
 
 @pytest.mark.parametrize('raw,expected', [
@@ -230,8 +230,9 @@ async def test_serve_passes_approved_origin_to_llm_clients(tmp_path, monkeypatch
 
 
 def test_production_hostname_network_fence():
-    with pytest.raises(AssertionError, match='production model network forbidden'):
-        socket.getaddrinfo('omlx.snowy-byzantine.ts.net', 443)
+    for host in ('any-model.example-tailnet.ts.net', 'model.example.test'):
+        with pytest.raises(AssertionError, match='production model network forbidden'):
+            socket.getaddrinfo(host, 443)
 
 
 @pytest.mark.parametrize('origin', ['', '   '])

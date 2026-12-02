@@ -619,6 +619,17 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
         # what the session is told is a question about bytes, not a rule.
         batch = await asyncio.to_thread(session.fetch_since, last_seen,
                                         allowlist.admit_headers)
+    except asyncio.CancelledError:
+        if verification_owned and not epoch_hazard:
+            try:
+                store.finish_mailbox_verification(mailbox)
+            except Exception:  # noqa: BLE001 - best-effort interlock release on cancel
+                pass
+        try:
+            await asyncio.to_thread(session.close)
+        except Exception:  # noqa: BLE001 - best-effort socket close on cancel
+            pass
+        raise
     except Exception as error:  # noqa: BLE001 - the poller never crashes the loop
         result.error = str(error)
         await asyncio.to_thread(session.close)

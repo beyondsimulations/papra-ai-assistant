@@ -181,7 +181,12 @@ def _token_key(raw: str) -> str:
     return TOKEN_SETTING_PREFIX + hashlib.sha256(raw.encode()).hexdigest()
 
 
-def unknown_buckets(store: Store, org_ids: object) -> list[str]:
+def unknown_buckets(
+    store: Store,
+    org_ids: object,
+    *,
+    known: set[str] | frozenset[str] | None = None,
+) -> list[str]:
     """Granted ids that name no bucket this suite has ever seen, sorted.
 
     The union of the two local listings — `ledger_org_ids()` and `documents_org_ids()` — is the
@@ -197,7 +202,8 @@ def unknown_buckets(store: Store, org_ids: object) -> list[str]:
     id that exists in Papra but is not yet indexed here is a warning, and an id that names a real
     but unrelated bucket is out of reach. Both are stated in the README's MCP section.
     """
-    known = set(store.ledger_org_ids()) | set(store.documents_org_ids())
+    if known is None:
+        known = set(store.ledger_org_ids()) | set(store.documents_org_ids())
     return sorted({org for org in (org_ids or []) if org not in known})
 
 

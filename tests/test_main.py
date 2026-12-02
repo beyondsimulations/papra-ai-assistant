@@ -122,7 +122,7 @@ async def test_sigint_stops_serve_too(tmp_path, monkeypatch):
 def _replay_env(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("PAPRA_BASE_URL", "http://papra:1221")
     monkeypatch.setenv("PAPRA_API_KEY", "k")
-    monkeypatch.setenv("LLM_BASE_URL", "https://omlx.snowy-byzantine.ts.net")
+    monkeypatch.setenv("LLM_BASE_URL", "https://model.example.test")
     monkeypatch.setenv("LLM_API_KEY", "k")
     monkeypatch.setenv("TITLE_MODEL", "t")
     monkeypatch.setenv("OCR_MODEL", "o")

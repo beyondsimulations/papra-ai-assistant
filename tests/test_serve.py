@@ -20,7 +20,7 @@ from papra_suite.store import Store
 BASE_ENV = {
     "PAPRA_ALLOWED_SENDERS": "sender@x.com",
     "PAPRA_BASE_URL": "http://papra:1221", "PAPRA_API_KEY": "k",
-    "LLM_BASE_URL": "https://omlx.snowy-byzantine.ts.net", "LLM_API_KEY": "k",
+    "LLM_BASE_URL": "https://model.example.test", "LLM_API_KEY": "k",
     "TITLE_MODEL": "t", "OCR_MODEL": "o", "ADMIN_PASSWORD": "p",
     "SWEEP_INTERVAL_S": "0",  # disable the sweep for the test
 }

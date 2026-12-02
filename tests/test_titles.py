@@ -52,7 +52,7 @@ async def test_generate_title_returns_sanitized_llm_output():
         content = '  "Rechnung 42 – Möbel"\n'
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
-    llm = LLMClient("https://omlx.snowy-byzantine.ts.net", "k", "m",
+    llm = LLMClient("https://model.example.test", "k", "m",
                     transport=httpx.MockTransport(handler))
     title = await generate_title(llm, filename="x.pdf", excerpt="inhalt")
     assert title == "Rechnung 42 – Möbel"
@@ -66,7 +66,7 @@ async def test_generate_title_empty_llm_response_uses_filename_fallback():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"choices": [{"message": {"content": ""}}]})
 
-    llm = LLMClient("https://omlx.snowy-byzantine.ts.net", "k", "m",
+    llm = LLMClient("https://model.example.test", "k", "m",
                     transport=httpx.MockTransport(handler))
     # quotes/whitespace make the chain observable: the fallback must be the
     # SANITIZED filename, not the raw one
@@ -78,7 +78,7 @@ async def test_generate_title_falls_back_on_llm_failure(caplog):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500)
 
-    llm = LLMClient("https://omlx.snowy-byzantine.ts.net", "k", "m", backoff_base_s=0.0,
+    llm = LLMClient("https://model.example.test", "k", "m", backoff_base_s=0.0,
                     transport=httpx.MockTransport(handler))
     title = await generate_title(llm, filename="rechnung-42.pdf", excerpt="inhalt")
     assert title == "rechnung-42.pdf"
@@ -103,7 +103,7 @@ async def test_generate_title_falls_back_on_malformed_2xx(response):
         responses["n"] += 1
         return response
 
-    llm = LLMClient("https://omlx.snowy-byzantine.ts.net", "k", "m", backoff_base_s=0.0,
+    llm = LLMClient("https://model.example.test", "k", "m", backoff_base_s=0.0,
                     transport=httpx.MockTransport(handler))
     title = await generate_title(llm, filename="rechnung-42.pdf", excerpt="inhalt")
     assert title == "rechnung-42.pdf"
@@ -135,7 +135,7 @@ async def test_generate_title_falls_back_on_a_permanent_completion():
             {"message": {"content": "Rechnung über die Miete 2026"},
              "finish_reason": "length"}]})
 
-    llm = LLMClient("https://omlx.snowy-byzantine.ts.net", "k", "m", backoff_base_s=0.0,
+    llm = LLMClient("https://model.example.test", "k", "m", backoff_base_s=0.0,
                     transport=httpx.MockTransport(handler))
     title = await generate_title(llm, filename="rechnung-42.pdf", excerpt="inhalt")
 

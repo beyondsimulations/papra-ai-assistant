@@ -24,7 +24,7 @@ from tests.test_config import BASE_ENV
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 FORBIDDEN_PERSONAL_OR_SECRET_PATTERNS = (
-    re.compile(r"snowy-byzantine", re.IGNORECASE),
+    re.compile(r"(?<!\.example)\.ts\.net\b", re.IGNORECASE),
     re.compile(r"beyondsimulations", re.IGNORECASE),
     re.compile(r"\bsk-[A-Za-z0-9]{16,}"),
     re.compile(r"\bghp_[A-Za-z0-9]{16,}"),
@@ -274,6 +274,7 @@ def test_compose_production_contract_and_isolation():
     assert suite_env["DATA_DIR"] == "/app/data"
     assert suite_env["PAPRA_LEGACY_WORKERS"] == "false"
     assert suite_env["PAPRA_DASHBOARD_ENABLED"] == "true"
+    assert suite_env["DASHBOARD_COOKIE_SECURE"] == "true"
     assert suite_env["DASHBOARD_BIND"] == "0.0.0.0:8080"
     assert suite_env["PAPRA_MCP_HOST"] == "0.0.0.0"
     assert suite_env["PAPRA_MCP_PORT"] == "8765"
@@ -353,6 +354,7 @@ def test_env_production_example_and_compose_load_cleanly_through_load_config():
     assert config.data_dir == Path("/app/data")
     assert config.legacy_workers is False
     assert config.dashboard_enabled is True
+    assert config.dashboard_cookie_secure is True
     assert config.dashboard_host == "0.0.0.0"
     assert config.dashboard_port == 8080
     assert config.mcp_host == "0.0.0.0"

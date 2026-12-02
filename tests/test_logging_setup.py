@@ -150,7 +150,7 @@ def test_register_config_secrets_adds_all_env_secrets(store, capsys):
 
     env = {
         "PAPRA_BASE_URL": "http://papra:1221", "PAPRA_API_KEY": "ppapi_env_key_1",
-        "LLM_BASE_URL": "https://omlx.snowy-byzantine.ts.net", "LLM_API_KEY": "llm_env_key_2",
+        "LLM_BASE_URL": "https://model.example.test", "LLM_API_KEY": "llm_env_key_2",
         "TITLE_MODEL": "t", "OCR_MODEL": "o", "ADMIN_PASSWORD": "admin_env_pw_3",
     }
     config = load_config(env)
@@ -175,3 +175,57 @@ def test_prefix_secrets_redact_longest_first(store, capsys):
     assert "xyz" not in redacted
     assert "abc123" not in redacted
     assert redacted == "failed for [REDACTED]"
+
+
+def test_secret_registry_snapshot_and_thread_safety():
+    import threading
+
+    from papra_suite.logging_setup import SecretRegistry
+
+    registry = SecretRegistry()
+    registry.add("alpha-secret")
+    registry.add("beta-secret")
+    snap = registry.snapshot()
+    assert isinstance(snap, tuple)
+    assert set(snap) == {"alpha-secret", "beta-secret"}
+
+    # Mutating after snapshot does not affect earlier snapshot
+    registry.add("gamma-secret")
+    assert "gamma-secret" not in snap
+    assert "gamma-secret" in registry.snapshot()
+
+    # Concurrent add(), redact(), and snapshot() across threads must never raise
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(4)
+
+    def writer(prefix: str) -> None:
+        try:
+            barrier.wait()
+            for idx in range(300):
+                registry.add(f"{prefix}-{idx:04d}")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def reader() -> None:
+        try:
+            barrier.wait()
+            for idx in range(300):
+                _ = registry.snapshot()
+                _ = registry.redact(f"payload with w1-{idx:04d} and alpha-secret")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=writer, args=("w1",)),
+        threading.Thread(target=writer, args=("w2",)),
+        threading.Thread(target=reader),
+        threading.Thread(target=reader),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+        assert not t.is_alive()
+
+    assert errors == [], f"concurrent SecretRegistry raised: {errors}"
+

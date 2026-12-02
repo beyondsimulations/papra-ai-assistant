@@ -268,6 +268,55 @@ async def test_login_sets_hardened_cookie_and_rejects_tampered_expired_or_wrong_
         store.close()
 
 
+async def test_dashboard_cookie_secure_config_forces_secure_cookie_over_http(tmp_path):
+    from papra_suite.dashboard import build_dashboard_app
+    from papra_suite.dashboard_auth import SESSION_COOKIE_NAME
+
+    default_cfg = _make_config(tmp_path)
+    assert default_cfg.dashboard_cookie_secure is False
+
+    secure_cfg = _make_config(tmp_path, DASHBOARD_COOKIE_SECURE="true")
+    assert secure_cfg.dashboard_cookie_secure is True
+
+    false_cfg = _make_config(tmp_path, DASHBOARD_COOKIE_SECURE="false")
+    assert false_cfg.dashboard_cookie_secure is False
+
+    store = _make_store(tmp_path)
+    try:
+        # When DASHBOARD_COOKIE_SECURE=true, plain HTTP (as proxied by tailscale serve with
+        # proxy_headers=False) still sets Secure on login and logout cookies.
+        app_secure = build_dashboard_app(secure_cfg, store, fail_delay_s=0.0)
+        async with _client_for(app_secure, base_url="http://127.0.0.1:8080") as client:
+            login_resp = await client.post("/login", data={"password": secure_cfg.admin_password})
+            assert login_resp.status_code == 303
+            login_cookie = login_resp.headers["set-cookie"]
+            assert f"{SESSION_COOKIE_NAME}=" in login_cookie
+            assert "secure" in login_cookie.lower()
+
+            # Simulate browser presenting the cookie back over TLS-terminated proxy
+            raw_token = login_cookie.split(f"{SESSION_COOKIE_NAME}=", 1)[1].split(";", 1)[0]
+            client.cookies.set(SESSION_COOKIE_NAME, raw_token)
+            page = await client.get("/")
+            assert page.status_code == 200
+            csrf = _extract_csrf(page.text)
+            logout_resp = await client.post("/logout", data={"csrf_token": csrf})
+            assert logout_resp.status_code == 303
+            assert "secure" in logout_resp.headers["set-cookie"].lower()
+
+        # When DASHBOARD_COOKIE_SECURE=false over plain HTTP, Secure is omitted.
+        app_plain = build_dashboard_app(false_cfg, store, fail_delay_s=0.0)
+        async with _client_for(app_plain, base_url="http://127.0.0.1:8080") as client:
+            login_resp = await client.post("/login", data={"password": false_cfg.admin_password})
+            assert login_resp.status_code == 303
+            assert "secure" not in login_resp.headers["set-cookie"].lower()
+            csrf = _extract_csrf((await client.get("/")).text)
+            logout_resp = await client.post("/logout", data={"csrf_token": csrf})
+            assert logout_resp.status_code == 303
+            assert "secure" not in logout_resp.headers["set-cookie"].lower()
+    finally:
+        store.close()
+
+
 async def test_logout_clears_cookie_and_requires_csrf(tmp_path):
     from papra_suite.dashboard import build_dashboard_app
 
@@ -1721,7 +1770,11 @@ async def test_ledger_count_content_conflicts_exact_and_used_by_status_page(tmp_
             assert "<strong>Content Conflicts</strong><br><span>1</span>" in resp.text
 
         # Resolving remaining conflict drops count to 0
-        store.ledger_resolve_content_replace("org_cnt", "doc_2")
+        store.ledger_record_delivery(
+            papra_org_id="org_cnt", papra_document_id="doc_2",
+            delivered_at="2026-12-01T12:05:00+00:00",
+            delivered_sha="sha_c", generation=1, clear_protection=True,
+        )
         assert store.ledger_count_content_conflicts() == 0
     finally:
         store.close()

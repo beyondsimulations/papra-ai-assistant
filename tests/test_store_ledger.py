@@ -2034,9 +2034,13 @@ def test_content_conflict_lifecycle_and_listing(store):
     assert kept.content_conflict_held_sha is None
     assert kept.content_conflict_new_sha is None
 
-    # Replace clears both content_protected and conflict metadata.
-    assert store.ledger_resolve_content_replace("org-a", "doc-a") is True
-    assert store.ledger_resolve_content_replace("org-a", "missing") is False
+    # Recording a delivery with clear_protection=True clears both content_protected
+    # and conflict metadata under the generation fence.
+    store.ledger_record_delivery(
+        papra_org_id="org-a", papra_document_id="doc-a",
+        delivered_at="2026-12-01T10:00:00+00:00", delivered_sha="33" * 32, generation=1,
+        clear_protection=True,
+    )
     unprotected = store.ledger_get("org-a", "doc-a")
     assert unprotected.content_protected is False
     assert unprotected.content_conflict_at is None

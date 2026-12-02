@@ -47,7 +47,7 @@ ORG = "org-1"
 SERVE_ENV = {
     "PAPRA_ALLOWED_SENDERS": "sender@example.com",
     "PAPRA_BASE_URL": "http://papra:1221", "PAPRA_API_KEY": "papra-key-1",
-    "LLM_BASE_URL": "https://omlx.snowy-byzantine.ts.net", "LLM_API_KEY": "llm-key-1",
+    "LLM_BASE_URL": "https://model.example.test", "LLM_API_KEY": "llm-key-1",
     "TITLE_MODEL": "title-model", "OCR_MODEL": "ocr-model", "ADMIN_PASSWORD": "admin-password",
     "SWEEP_INTERVAL_S": "0",
     "PAPRA_KREUZAKT_URL": "http://kreuzakt.test",

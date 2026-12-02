@@ -1,6 +1,8 @@
 import json
 import logging
 import sys
+import threading
+from collections.abc import Iterable
 from datetime import UTC, datetime
 
 REDACTED = "[REDACTED]"
@@ -10,17 +12,32 @@ class SecretRegistry:
     """Single shared registry of secret values; one filter consults it."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._secrets: set[str] = set()
 
     def add(self, value: str | None) -> None:
         if value:
-            self._secrets.add(value)
+            with self._lock:
+                self._secrets.add(value)
+
+    def snapshot(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._secrets)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._secrets.clear()
+
+    def replace_all(self, values: Iterable[str]) -> None:
+        with self._lock:
+            self._secrets.clear()
+            self._secrets.update(v for v in values if v)
 
     def redact(self, text: str) -> str:
         # Longest-first: a secret that is a strict prefix of another must not
         # be replaced first, or the longer secret's suffix leaks
         # ({"abc123", "abc123xyz"} on "abc123xyz" -> "[REDACTED]xyz").
-        for secret in sorted(self._secrets, key=len, reverse=True):
+        for secret in sorted(self.snapshot(), key=len, reverse=True):
             if secret in text:
                 text = text.replace(secret, REDACTED)
         return text

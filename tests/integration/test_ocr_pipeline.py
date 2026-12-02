@@ -39,7 +39,7 @@ async def stack(tmp_path, papra_stack):
     store.create_org(papra_org_id=org_id, name="Integration Org")
     config = load_config({
         "PAPRA_BASE_URL": base_url, "PAPRA_API_KEY": api_key,
-        "LLM_BASE_URL": "https://omlx.snowy-byzantine.ts.net", "LLM_API_KEY": "k",
+        "LLM_BASE_URL": "https://model.example.test", "LLM_API_KEY": "k",
         "TITLE_MODEL": "t", "OCR_MODEL": "o", "ADMIN_PASSWORD": "p",
         "DATA_DIR": str(tmp_path),
     })

@@ -72,7 +72,7 @@ def _build_combined_secret_registry(store: Store, config: Any) -> SecretRegistry
     than rendering unredacted job errors.
     """
     registry = SecretRegistry()
-    for secret in tuple(SECRET_REGISTRY._secrets):
+    for secret in SECRET_REGISTRY.snapshot():
         registry.add(secret)
     for secret in (
         getattr(config, "papra_api_key", None),
@@ -201,11 +201,19 @@ def read_mcp_snapshot(store: Store, config: Any) -> dict[str, Any]:
     state_info = mcp_server.mcp_state(store, config)
     orgs = store.list_orgs()
     tokens = mcp_tokens.list_tokens(store)
+    has_scoped_tokens = any(not info.scope_all for info in tokens)
+    known = (
+        set(store.ledger_org_ids()) | set(store.documents_org_ids())
+        if has_scoped_tokens
+        else frozenset()
+    )
     token_rows = [
         {
             "info": info,
             "unknown_buckets": (
-                [] if info.scope_all else mcp_tokens.unknown_buckets(store, info.org_ids)
+                []
+                if info.scope_all
+                else mcp_tokens.unknown_buckets(store, info.org_ids, known=known)
             ),
         }
         for info in tokens

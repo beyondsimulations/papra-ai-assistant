@@ -8,7 +8,7 @@ BASE_ENV = {
     "PAPRA_ALLOWED_SENDERS": "sender@x.com",
     "PAPRA_BASE_URL": "http://papra:1221",
     "PAPRA_API_KEY": "ppapi_" + "x" * 64,
-    "LLM_BASE_URL": "https://omlx.snowy-byzantine.ts.net",
+    "LLM_BASE_URL": "https://model.example.test",
     "LLM_API_KEY": "sk-test",
     "TITLE_MODEL": "qwen3-4b",
     "OCR_MODEL": "qwen3-vl-8b",

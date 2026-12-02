@@ -40,7 +40,9 @@ content delivery.
 ## 3. Tailscale Exposure & Network Isolation
 
 - **Dashboard (`127.0.0.1:8080`)**: expose privately to the tailnet with
-  `tailscale serve` (never public internet / never Tailscale Funnel):
+  `tailscale serve` (never public internet / never Tailscale Funnel).
+  `compose.production.yml` sets `DASHBOARD_COOKIE_SECURE=true` so `papra_session`
+  cookies always carry `Secure` over the TLS-terminated proxy:
 
   ```bash
   tailscale serve --bg --https=8443 http://127.0.0.1:8080

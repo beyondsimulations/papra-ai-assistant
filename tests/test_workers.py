@@ -27,7 +27,7 @@ from papra_suite.store import Store
 BASE_ENV = {
     "PAPRA_ALLOWED_SENDERS": "sender@x.com",
     "PAPRA_BASE_URL": "http://papra:1221", "PAPRA_API_KEY": "k",
-    "LLM_BASE_URL": "https://omlx.snowy-byzantine.ts.net", "LLM_API_KEY": "k",
+    "LLM_BASE_URL": "https://model.example.test", "LLM_API_KEY": "k",
     "TITLE_MODEL": "t", "OCR_MODEL": "o", "ADMIN_PASSWORD": "p",
 }
 
@@ -84,7 +84,7 @@ def make_llm(responses: list[str], finish_reasons: list[str] | None = None):
 
     from papra_suite.llm_client import LLMClient
 
-    return LLMClient("https://omlx.snowy-byzantine.ts.net", "k", "m", backoff_base_s=0.0,
+    return LLMClient("https://model.example.test", "k", "m", backoff_base_s=0.0,
                      transport=httpx.MockTransport(handler)), calls
 
 
@@ -232,7 +232,7 @@ async def test_a_handover_that_lands_mid_ocr_stops_the_write(store, config):
             store.set_setting("index_content_delivery", "true")
         return httpx.Response(200, json={"choices": [{"message": {"content": "# Seite"}}]})
 
-    llm = LLMClient("https://omlx.snowy-byzantine.ts.net", "k", "m", backoff_base_s=0.0,
+    llm = LLMClient("https://model.example.test", "k", "m", backoff_base_s=0.0,
                     transport=httpx.MockTransport(handler))
     papra = StubPapra(pdf_bytes)
 

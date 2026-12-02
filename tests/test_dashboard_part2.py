@@ -1184,3 +1184,60 @@ async def test_mint_token_post_still_returns_plaintext_if_post_mint_snapshot_fai
             assert ctx.scope_all is True
     finally:
         store.close()
+
+
+def test_read_mcp_snapshot_queries_known_buckets_once_across_many_tokens(tmp_path, monkeypatch):
+    from papra_suite import dashboard_ops
+
+    config = _make_config(tmp_path)
+    store = _make_store(tmp_path)
+    try:
+        store.ledger_upsert_reference(
+            papra_org_id="org_known_ledger",
+            papra_document_id="doc_1",
+            file_hash="aa" * 32,
+            papra_original_name="a.pdf",
+        )
+        store.record_document_seen(
+            papra_org_id="org_known_docs",
+            papra_document_id="doc_2",
+            name="b.pdf",
+            mime="application/pdf",
+            ingested_via="test",
+        )
+        for idx in range(5):
+            mcp_tokens.mint_token(
+                store,
+                label=f"scoped-device-{idx}",
+                org_ids=["org_known_ledger", "org_known_docs", f"org_unknown_{idx}"],
+                scope_all=False,
+            )
+
+        ledger_calls = 0
+        docs_calls = 0
+        orig_ledger = store.ledger_org_ids
+        orig_docs = store.documents_org_ids
+
+        def counted_ledger():
+            nonlocal ledger_calls
+            ledger_calls += 1
+            return orig_ledger()
+
+        def counted_docs():
+            nonlocal docs_calls
+            docs_calls += 1
+            return orig_docs()
+
+        monkeypatch.setattr(store, "ledger_org_ids", counted_ledger)
+        monkeypatch.setattr(store, "documents_org_ids", counted_docs)
+
+        snapshot = dashboard_ops.read_mcp_snapshot(store, config)
+        assert ledger_calls == 1
+        assert docs_calls == 1
+        assert len(snapshot["tokens"]) == 5
+        by_label = {row["info"].label: row["unknown_buckets"] for row in snapshot["tokens"]}
+        for idx in range(5):
+            assert by_label[f"scoped-device-{idx}"] == [f"org_unknown_{idx}"]
+    finally:
+        store.close()
+

@@ -15,6 +15,9 @@ services:
       DATA_DIR: /app/data
       PAPRA_LEGACY_WORKERS: "false"
       PAPRA_DASHBOARD_ENABLED: "true"
+      # Set Secure on session cookies even though tailscale serve proxies plain
+      # HTTP to loopback (uvicorn runs with proxy_headers=False).
+      DASHBOARD_COOKIE_SECURE: "true"
       # Container listeners bind 0.0.0.0 so Docker bridge port forwarding can
       # reach them; host `ports:` below bind 127.0.0.1 only so Atlas stays
       # unreachable from the LAN (expose privately via `tailscale serve`).

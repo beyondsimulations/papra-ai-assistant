@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import html
 import logging
 import sqlite3
 from collections.abc import Callable
@@ -31,6 +30,7 @@ from papra_suite.dashboard_auth import (
     verify_csrf_token,
     verify_session_token,
 )
+from papra_suite.dashboard_ops import _esc
 from papra_suite.mail import MailboxSession
 from papra_suite.store import (
     VALID_SSL_MODES,
@@ -171,12 +171,6 @@ class _SecurityHeadersMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
-
-
-def _esc(value: object) -> str:
-    if value is None:
-        return ""
-    return html.escape(str(value), quote=True)
 
 
 def _html_response(body: str, *, status_code: int = 200) -> HTMLResponse:
@@ -850,7 +844,10 @@ def build_dashboard_app(
             path="/",
             httponly=True,
             samesite="lax",
-            secure=(request.url.scheme == "https"),
+            secure=(
+                bool(getattr(config, "dashboard_cookie_secure", False))
+                or request.url.scheme == "https"
+            ),
         )
         return response
 
@@ -864,7 +861,10 @@ def build_dashboard_app(
             path="/",
             httponly=True,
             samesite="lax",
-            secure=(request.url.scheme == "https"),
+            secure=(
+                bool(getattr(config, "dashboard_cookie_secure", False))
+                or request.url.scheme == "https"
+            ),
         )
         return response
 

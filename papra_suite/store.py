@@ -2860,20 +2860,6 @@ class Store:
             )
         return cursor.rowcount > 0
 
-    def ledger_resolve_content_replace(
-        self, papra_org_id: str, papra_document_id: str,
-    ) -> bool:
-        """Clear content protection and any recorded content conflict."""
-        with self._lock, self._conn:
-            cursor = self._conn.execute(
-                "UPDATE index_ledger SET content_protected = 0,"
-                " content_conflict_at = NULL, content_conflict_held_sha = NULL,"
-                " content_conflict_new_sha = NULL"
-                " WHERE papra_org_id = ? AND papra_document_id = ?",
-                (papra_org_id, papra_document_id),
-            )
-        return cursor.rowcount > 0
-
     def ledger_record_metadata(
         self, *, papra_org_id: str, papra_document_id: str, name: str | None = None,
         date: str | None = None, notes: str | None = None,

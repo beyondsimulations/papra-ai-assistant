@@ -16,10 +16,9 @@ def _isolate_secret_registry():
     redaction, and a leaked secret redacts other tests' sentinels (observed:
     "idem[REDACTED]otency sentinel line"). One mechanism, one place — module
     -level copies of this isolation are unnecessary."""
-    saved = set(SECRET_REGISTRY._secrets)
+    saved = SECRET_REGISTRY.snapshot()
     yield
-    SECRET_REGISTRY._secrets.clear()
-    SECRET_REGISTRY._secrets.update(saved)
+    SECRET_REGISTRY.replace_all(saved)
 
 
 @pytest.fixture(autouse=True)
@@ -62,8 +61,10 @@ def _forbid_production_model_network(monkeypatch):
     def guard(host):
         if isinstance(host, bytes):
             host = host.decode('ascii', errors='replace')
-        if isinstance(host, str) and host.lower().rstrip('.') == 'omlx.snowy-byzantine.ts.net':
-            raise AssertionError('production model network forbidden')
+        if isinstance(host, str):
+            cleaned = host.lower().rstrip('.')
+            if cleaned.endswith('.ts.net') or cleaned == 'model.example.test':
+                raise AssertionError('production model network forbidden')
 
     def resolve(host, *args, **kwargs):
         guard(host)

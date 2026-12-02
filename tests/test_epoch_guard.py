@@ -921,3 +921,47 @@ async def test_validation_commit_failure_keeps_pending_without_poll_evidence(
     assert row.epoch_verification_token
     assert replace(row, epoch_verification_token=None) == before
     assert session.closed
+
+
+@pytest.mark.parametrize("stage", ["connect", "select_inbox"])
+async def test_cancelled_during_verification_releases_token_and_closes_session(
+    ctx, monkeypatch, stage
+):
+    import asyncio
+    import threading
+
+    store, mid, org = ctx
+    before = store.get_mailbox(mid)
+    entered = threading.Event()
+    release = threading.Event()
+    session = FakeSession(uidvalidity="111")
+
+    def block():
+        entered.set()
+        release.wait(5)
+        if stage == "select_inbox":
+            return "111"
+
+    setattr(session, stage, block)
+    monkeypatch.setattr("papra_suite.mail.MailboxSession", lambda **kw: session)
+    task = asyncio.create_task(poll_mailbox_once(store, StubClient(), before, org, allowlist=ALLOW))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+
+    assert session.closed
+    row = store.get_mailbox(mid)
+    assert row.epoch_verification_token is None
+    assert row.epoch_block_reason is None
+
+    # Mailbox remains pollable on restart
+    fresh_session = FakeSession(uidvalidity="111")
+    monkeypatch.setattr("papra_suite.mail.MailboxSession", lambda **kw: fresh_session)
+    result = await poll_mailbox_once(store, StubClient(), row, org, allowlist=ALLOW)
+    assert result.error is None
+    assert not result.ingestion_paused
+

@@ -117,7 +117,6 @@ def test_the_ledger_view_exposes_exactly_the_reads_and_no_write(tmp_path, store)
         for conflict_write in (
             "ledger_record_content_conflict",
             "ledger_resolve_content_keep_papra",
-            "ledger_resolve_content_replace",
         ):
             assert conflict_write in FORBIDDEN_WRITE_NAMES
         assert not hasattr(reader, "migrate"), "the listener would migrate on first read"
