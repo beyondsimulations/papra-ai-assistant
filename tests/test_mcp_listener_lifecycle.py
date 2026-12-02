@@ -333,3 +333,67 @@ def test_a_bracketed_host_that_is_not_an_ipv6_literal_is_refused():
     for bad in ("[papra-mcp.ts.net]", "[::1]:8765", "[::1"):
         with pytest.raises(ConfigError):
             load_config(dict(BASE_ENV, PAPRA_MCP_HOST=bad))
+
+
+# --- PAPRA_PUBLIC_URL for clickable open_document links -------------------------------------
+
+
+async def test_mcp_listener_uses_papra_public_url_when_set_and_falls_back_to_base_url(
+        monkeypatch, tmp_path, store):
+    """run_mcp_listener passes config.papra_public_url to build_mcp_app when set
+    so open_document returns clickable tailnet URLs while PAPRA_BASE_URL stays
+    internal, and falls back to config.papra_base_url when PAPRA_PUBLIC_URL is empty."""
+    import asyncio
+
+    import uvicorn
+
+    from papra_suite import mcp_server
+    from papra_suite.config import load_config
+    from papra_suite.mcp_server import run_mcp_listener
+
+    seen_bases: list[str | None] = []
+    real_build_mcp_app = mcp_server.build_mcp_app
+
+    def spy_build_mcp_app(*args, **kwargs):
+        seen_bases.append(kwargs.get("papra_base_url"))
+        return real_build_mcp_app(*args, **kwargs)
+
+    class ImmediateStopUvicorn:
+        def __init__(self, config):
+            self.config = config
+            self.should_exit = False
+
+        async def serve(self):
+            while not self.should_exit:
+                await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(mcp_server, "build_mcp_app", spy_build_mcp_app)
+    monkeypatch.setattr(uvicorn, "Server", ImmediateStopUvicorn)
+
+    # 1. With PAPRA_PUBLIC_URL configured -> open_document gets the public URL.
+    cfg_public = load_config({
+        **SERVE_ENV,
+        "DATA_DIR": str(tmp_path),
+        "PAPRA_BASE_URL": "http://papra:1221",
+        "PAPRA_PUBLIC_URL": "https://papra.example.ts.net",
+    })
+    stop1 = asyncio.Event()
+    stop1.set()
+    await run_mcp_listener(
+        cfg_public, store, papra=OkPapra(), kreuzakt=OkKreuzakt(), stop=stop1
+    )
+
+    # 2. Without PAPRA_PUBLIC_URL -> falls back to PAPRA_BASE_URL.
+    cfg_fallback = load_config({
+        **SERVE_ENV,
+        "DATA_DIR": str(tmp_path),
+        "PAPRA_BASE_URL": "http://papra:1221",
+        "PAPRA_PUBLIC_URL": "",
+    })
+    stop2 = asyncio.Event()
+    stop2.set()
+    await run_mcp_listener(
+        cfg_fallback, store, papra=OkPapra(), kreuzakt=OkKreuzakt(), stop=stop2
+    )
+
+    assert seen_bases == ["https://papra.example.ts.net", "http://papra:1221"]

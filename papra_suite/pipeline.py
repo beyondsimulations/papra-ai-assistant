@@ -407,249 +407,261 @@ async def serve(config, *, stop: asyncio.Event | None = None,
     """
     from papra_suite.logging_setup import register_config_secrets, setup_logging
 
+    # Initialize JSON logging and secret redaction before any startup checks so
+    # refusal, handover-window, recovery, and prune messages are formatted and
+    # redacted consistently.
+    setup_logging()
+    register_config_secrets(config)
+
     stop = stop or asyncio.Event()
     owns_store = store is None
     if store is None:
         store = Store(config.data_dir / "state.db")
-    store.migrate()
-    _sync_settings_from_config(store, config)
-    # The two-writer refusal comes before anything else that can reach the network, and
-    # before any task is started: a container that half-indexes a corpus and then exits has
-    # already done the damage the refusal exists to prevent. Both halves of the pair are
-    # read from where their users read them — the gate from the store, because that is what
-    # the writer consults, and `legacy_workers` from the config that was just seeded into
-    # it, because that is what the operator started the process with.
-    conflict = content_writer_conflict(store.settings_flag("index_content_delivery"),
-                                       config.legacy_workers)
-    if conflict is not None:
-        logger.error("refusing to start: %s", conflict)
-        raise conflict
-    if not config.legacy_workers and not store.settings_flag("index_content_delivery"):
-        # Legitimate and temporary — the drain window between the two flags — but never
-        # silent. A window that has lasted a week reads as a configuration, and the
-        # symptom is only visible as text that never arrives.
-        logger.error(
-            "no content writer in this process is running: PAPRA_LEGACY_WORKERS is off "
-            "and PAPRA_INDEX_CONTENT_DELIVERY is off, so neither our worker nor the bridge "
-            "writes Papra's `content` column (handover window; Papra's own extraction still "
-            "runs on upload). Turn on the delivery flag once the ocr queue has drained; "
-            "`papra-suite check` prints this too.")
-    recovered = store.recover_running_jobs()
-    if recovered:
-        logger.info("recovered %d stale running job(s) at startup", recovered)
-    # Ingest events are pruned here at startup and once per sweep pass rather
-    # than by a periodic task of their own. The window is 90 days and a container
-    # restarts far more often than that, so a dedicated pruner would be a second
-    # thing to get right for no gain — and unlike the jobs table, a stale row here
-    # costs disk and a longer listing, never correctness.
-    _prune_ingest_events_quietly(store)
-    setup_logging()
-    register_config_secrets(config)
 
     built_clients: list = []
-    if papra is None:
-        papra = PapraClient(config.papra_base_url, config.papra_api_key)
-        built_clients.append(papra)
-    if config.legacy_workers:
-        if ocr_llm is None:
-            ocr_llm = LLMClient(config.llm_base_url, config.llm_api_key,
-                                config.ocr_model, timeout_s=300.0,
-                                approved_origin=config.approved_model_origin or None)
-            built_clients.append(ocr_llm)
-        if title_llm is None:
-            title_llm = LLMClient(config.llm_base_url, config.llm_api_key,
-                                  config.title_model, timeout_s=300.0,
-                                  approved_origin=config.approved_model_origin or None)
-            built_clients.append(title_llm)
-    if kreuzakt is None:
-        kreuzakt = KreuzaktClient(config.kreuzakt_base_url)
-        built_clients.append(kreuzakt)
-
     tasks: list[asyncio.Task] = []
     poll_tasks: dict[str, asyncio.Task] = {}
     polling_active: set[str] = set()
     fatal: list[BaseException] = []
     reaping = False
+    stop_waiter: asyncio.Task | None = None
 
-    def _supervise(task: asyncio.Task, name: str) -> None:
-        """Log a long-lived task's exit, loudly only when it is NOT designed.
-
-        A task that RAISED is a real crash: ERROR "exited unexpectedly".
-        A task that returned CLEANLY exited by design (a 3-strike-disabled
-        or runtime-deleted mailbox stops its poll loop normally): INFO,
-        not a false crash alarm in the log stream.
-        """
-        def _on_done(done: asyncio.Task) -> None:
-            if done.cancelled():
-                return  # expected shutdown path
-            error = done.exception()
-            if error is not None:
-                logger.error("task %s exited unexpectedly: %s", name, error)
-            else:
-                logger.info("task %s exited", name)
-        task.add_done_callback(_on_done)
-
-    def ensure_mailbox_poller(mailbox_id: str) -> None:
-        """Start a poll loop for an active mailbox if one is not already running."""
-        if reaping or stop.is_set():
-            return
-        existing = poll_tasks.get(mailbox_id)
-        if existing is not None and not existing.done():
-            return
-        mailbox = store.get_mailbox(mailbox_id)
-        if (
-            mailbox is None
-            or not mailbox.enabled
-            or getattr(mailbox, "operator_paused", False)
-            or getattr(mailbox, "epoch_block_reason", None)
-            or getattr(mailbox, "epoch_verification_token", None)
-        ):
-            return
-        task = asyncio.create_task(
-            _poll_loop(store, papra, mailbox, allowlist=config.allowed_senders,
-                       polling_active=polling_active),
-            name=f"poll:{mailbox.id}",
-        )
-        _supervise(task, task.get_name())
-        poll_tasks[mailbox.id] = task
-
-    for mailbox in store.list_mailboxes(enabled_only=True):
-        ensure_mailbox_poller(mailbox.id)
-    if config.legacy_workers:
-        # With the legacy writers switched off these loops are what keeps claiming from a
-        # queue nobody is filling any more, and a drain is only provable when the loops are
-        # gone rather than merely idle. The evidence the handover asks for is the same queue
-        # read empty twice a minute apart:
-        # `papra-suite jobs --kind ocr --drain` — no `ocr` row in `pending` or `running`,
-        # both times.
-        for _ in range(config.ocr_concurrency):
-            tasks.append(asyncio.create_task(worker_loop(
-                store, kind="ocr",
-                handler=lambda job: run_ocr_job(papra, ocr_llm, job, config=config,
-                                                store=store),
-            ), name="ocr-worker"))
-        tasks.append(asyncio.create_task(worker_loop(
-            store, kind="title",
-            handler=lambda job: run_title_job(papra, title_llm, job, store=store),
-        ), name="title-worker"))
-    # ONE index worker, on purpose. Correlating an upload needs its queue row inside
-    # the newest-100 window, so uploads are serial by construction: a second worker
-    # would interleave uploads and make each other's correlation fail.
-    # `max_attempts` goes to the LOOP as well as the handler: the loop is what spends
-    # an attempt and decides the job is over, and the handler needs the same number to
-    # know when a re-run of a Kreuzakt row is the last one anyone will ask for.
-    tasks.append(asyncio.create_task(worker_loop(
-        store, kind="index",
-        handler=lambda job: run_index_job(
-            kreuzakt, store, job, papra=papra,
-            poll_s=config.index_poll_interval_s,
-            wait_timeout_s=config.index_wait_timeout_s,
-            max_attempts=config.index_max_attempts,
-            max_document_bytes=config.max_document_bytes),
-        max_attempts=config.index_max_attempts,
-    ), name="index-worker"))
-    if config.sweep_interval_s > 0:
-        tasks.append(asyncio.create_task(
-            _sweep_loop(store, papra, config.sweep_interval_s, kreuzakt=kreuzakt,
-                        max_document_bytes=config.max_document_bytes),
-            name="sweep"))
-    # The convergence pass runs whether or not the gate is open, and says nothing while it
-    # is shut: the gate is read per pass, so the loop being up is what makes a flag flip
-    # take effect without a restart, and a loop that had to be started on demand is a loop
-    # that quietly never ran on the day the handover happened.
-    tasks.append(asyncio.create_task(
-        _verification_loop(store, papra, kreuzakt,
-                           interval_s=DEFAULT_VERIFICATION_INTERVAL_S, stop=stop),
-        name="verification"))
-    # The MCP listener is the one part of this process that answers the network, so it starts only
-    # on an explicit settings row — the same discipline as both delivery flags. Off, the operator
-    # gets no listener and no mystery port; on, the listener shares `serve`'s store and clients
-    # rather than opening a second set of credentials behind them, and `resolve_bind` inside it is
-    # what keeps it on loopback.
-    from papra_suite import mcp_server
-
-    listener_task = None
-    if mcp_server.mcp_listener_requested(store):
-        listener_task = asyncio.create_task(
-            mcp_server.run_mcp_listener(config, store, papra=papra, kreuzakt=kreuzakt, stop=stop),
-            name="mcp")
-        tasks.append(listener_task)
-    else:
-        logger.info("mcp: listener disabled (set the %s setting to 1 to start it); "
-                    "tokens are minted with `papra-suite mcp-token --create` either way",
-                    mcp_server.MCP_ENABLED_SETTING)
-
-    dashboard_task = None
-    dashboard_error_cls = None
-    if getattr(config, "dashboard_enabled", False):
-        from papra_suite import dashboard
-
-        dashboard_error_cls = dashboard.DashboardListenerDied
-        dashboard_task = asyncio.create_task(
-            dashboard.run_dashboard_listener(
-                config, store, papra=papra, kreuzakt=kreuzakt, stop=stop,
-                on_mailbox_active=ensure_mailbox_poller,
-                is_mailbox_polling=lambda mid: mid in polling_active),
-            name="dashboard")
-        tasks.append(dashboard_task)
-
-    watched_listeners = {task for task in (listener_task, dashboard_task) if task is not None}
-    for task in tasks:
-        if task not in watched_listeners:
-            _supervise(task, task.get_name())
-
-    def _watch_listener(task: asyncio.Task, *, error_cls: type[BaseException]) -> None:
-        """The listener's death ends the process; every other hosted task only logs.
-
-        A dead port beside a live `serve` is invisible from outside: `check` still prints
-        `mcp: enabled`, the app's own health endpoint still answers, and a container that eventually
-        stops with exit 0 cannot be restarted by a `restart: on-failure` policy. So the listener's
-        exit — raised OR returned — becomes `error_cls`, reaped below and raised after the
-        other tasks have been cancelled. The one exit that is not a death is a clean return after a
-        shutdown somebody else asked for.
-        """
-        def _on_done(done: asyncio.Task) -> None:
-            if done.cancelled():
-                # Cancellation is only clean when THIS function started it. A listener that
-                # cancelled itself, or let a `CancelledError` escape, is the same dead port with a
-                # quieter traceback, so `reaping` — not the cancellation — says who asked.
-                if not reaping:
-                    fatal.append(error_cls(
-                        f"task {done.get_name()} was cancelled although nothing had asked it to"
-                        " stop"))
-                    logger.error("%s", fatal[-1])
-                    stop.set()
-                return
-            error = done.exception()
-            # A raised exit is ALWAYS a death. A listener may set `stop` itself on the way
-            # out — that is how it brings the process down — so the flag cannot tell a requested
-            # shutdown from the listener's own failure; only the exception can. One clean return is
-            # not fatal: the listener saw a shutdown that somebody else asked for.
-            if error is None and stop.is_set():
-                logger.info("task %s exited", done.get_name())
-                return
-            fatal.append(_listener_death(done.get_name(), error, error_cls=error_cls))
-            logger.error("%s", fatal[-1])
-            stop.set()
-        task.add_done_callback(_on_done)
-
-    if listener_task is not None:
-        _watch_listener(listener_task, error_cls=mcp_server.McpListenerDied)
-    if dashboard_task is not None and dashboard_error_cls is not None:
-        _watch_listener(dashboard_task, error_cls=dashboard_error_cls)
-
-    stop_waiter = asyncio.create_task(stop.wait())
     try:
+        store.migrate()
+        _sync_settings_from_config(store, config)
+        # The two-writer refusal comes before anything else that can reach the network, and
+        # before any task is started: a container that half-indexes a corpus and then exits has
+        # already done the damage the refusal exists to prevent. Both halves of the pair are
+        # read from where their users read them — the gate from the store, because that is what
+        # the writer consults, and `legacy_workers` from the config that was just seeded into
+        # it, because that is what the operator started the process with.
+        conflict = content_writer_conflict(store.settings_flag("index_content_delivery"),
+                                           config.legacy_workers)
+        if conflict is not None:
+            logger.error("refusing to start: %s", conflict)
+            raise conflict
+        if not config.legacy_workers and not store.settings_flag("index_content_delivery"):
+            # Legitimate and temporary — the drain window between the two flags — but never
+            # silent. A window that has lasted a week reads as a configuration, and the
+            # symptom is only visible as text that never arrives.
+            logger.error(
+                "no content writer in this process is running: PAPRA_LEGACY_WORKERS is off "
+                "and PAPRA_INDEX_CONTENT_DELIVERY is off, so neither our worker nor the bridge "
+                "writes Papra's `content` column (handover window; Papra's own extraction still "
+                "runs on upload). Turn on the delivery flag once the ocr queue has drained; "
+                "`papra-suite check` prints this too.")
+        recovered = store.recover_running_jobs()
+        if recovered:
+            logger.info("recovered %d stale running job(s) at startup", recovered)
+        # Ingest events are pruned here at startup and once per sweep pass rather
+        # than by a periodic task of their own. The window is 90 days and a container
+        # restarts far more often than that, so a dedicated pruner would be a second
+        # thing to get right for no gain — and unlike the jobs table, a stale row here
+        # costs disk and a longer listing, never correctness.
+        _prune_ingest_events_quietly(store)
+
+        if papra is None:
+            papra = PapraClient(config.papra_base_url, config.papra_api_key)
+            built_clients.append(papra)
+        if config.legacy_workers:
+            if ocr_llm is None:
+                ocr_llm = LLMClient(config.llm_base_url, config.llm_api_key,
+                                    config.ocr_model, timeout_s=300.0,
+                                    approved_origin=config.approved_model_origin or None)
+                built_clients.append(ocr_llm)
+            if title_llm is None:
+                title_llm = LLMClient(config.llm_base_url, config.llm_api_key,
+                                      config.title_model, timeout_s=300.0,
+                                      approved_origin=config.approved_model_origin or None)
+                built_clients.append(title_llm)
+        if kreuzakt is None:
+            kreuzakt = KreuzaktClient(config.kreuzakt_base_url)
+            built_clients.append(kreuzakt)
+
+        def _supervise(task: asyncio.Task, name: str) -> None:
+            """Log a long-lived task's exit, loudly only when it is NOT designed.
+
+            A task that RAISED is a real crash: ERROR "exited unexpectedly".
+            A task that returned CLEANLY exited by design (a 3-strike-disabled
+            or runtime-deleted mailbox stops its poll loop normally): INFO,
+            not a false crash alarm in the log stream.
+            """
+            def _on_done(done: asyncio.Task) -> None:
+                if done.cancelled():
+                    return  # expected shutdown path
+                error = done.exception()
+                if error is not None:
+                    logger.error("task %s exited unexpectedly: %s", name, error)
+                else:
+                    logger.info("task %s exited", name)
+            task.add_done_callback(_on_done)
+
+        def ensure_mailbox_poller(mailbox_id: str) -> None:
+            """Start a poll loop for an active mailbox if one is not already running."""
+            if reaping or stop.is_set():
+                return
+            existing = poll_tasks.get(mailbox_id)
+            if existing is not None and not existing.done():
+                return
+            mailbox = store.get_mailbox(mailbox_id)
+            if (
+                mailbox is None
+                or not mailbox.enabled
+                or getattr(mailbox, "operator_paused", False)
+                or getattr(mailbox, "epoch_block_reason", None)
+                or getattr(mailbox, "epoch_verification_token", None)
+            ):
+                return
+            task = asyncio.create_task(
+                _poll_loop(store, papra, mailbox, allowlist=config.allowed_senders,
+                           polling_active=polling_active),
+                name=f"poll:{mailbox.id}",
+            )
+            _supervise(task, task.get_name())
+            poll_tasks[mailbox.id] = task
+
+        for mailbox in store.list_mailboxes(enabled_only=True):
+            ensure_mailbox_poller(mailbox.id)
+        if config.legacy_workers:
+            # With the legacy writers switched off these loops are what keeps claiming from a
+            # queue nobody is filling any more, and a drain is only provable when the loops are
+            # gone rather than merely idle. The evidence the handover asks for is the same queue
+            # read empty twice a minute apart:
+            # `papra-suite jobs --kind ocr --drain` — no `ocr` row in `pending` or `running`,
+            # both times.
+            for _ in range(config.ocr_concurrency):
+                tasks.append(asyncio.create_task(worker_loop(
+                    store, kind="ocr",
+                    handler=lambda job: run_ocr_job(papra, ocr_llm, job, config=config,
+                                                    store=store),
+                ), name="ocr-worker"))
+            tasks.append(asyncio.create_task(worker_loop(
+                store, kind="title",
+                handler=lambda job: run_title_job(papra, title_llm, job, store=store),
+            ), name="title-worker"))
+        # ONE index worker, on purpose. Correlating an upload needs its queue row inside
+        # the newest-100 window, so uploads are serial by construction: a second worker
+        # would interleave uploads and make each other's correlation fail.
+        # `max_attempts` goes to the LOOP as well as the handler: the loop is what spends
+        # an attempt and decides the job is over, and the handler needs the same number to
+        # know when a re-run of a Kreuzakt row is the last one anyone will ask for.
+        tasks.append(asyncio.create_task(worker_loop(
+            store, kind="index",
+            handler=lambda job: run_index_job(
+                kreuzakt, store, job, papra=papra,
+                poll_s=config.index_poll_interval_s,
+                wait_timeout_s=config.index_wait_timeout_s,
+                max_attempts=config.index_max_attempts,
+                max_document_bytes=config.max_document_bytes),
+            max_attempts=config.index_max_attempts,
+        ), name="index-worker"))
+        if config.sweep_interval_s > 0:
+            tasks.append(asyncio.create_task(
+                _sweep_loop(store, papra, config.sweep_interval_s, kreuzakt=kreuzakt,
+                            max_document_bytes=config.max_document_bytes),
+                name="sweep"))
+        # The convergence pass runs whether or not the gate is open, and says nothing while it
+        # is shut: the gate is read per pass, so the loop being up is what makes a flag flip
+        # take effect without a restart, and a loop that had to be started on demand is a loop
+        # that quietly never ran on the day the handover happened.
+        tasks.append(asyncio.create_task(
+            _verification_loop(store, papra, kreuzakt,
+                               interval_s=DEFAULT_VERIFICATION_INTERVAL_S, stop=stop),
+            name="verification"))
+        # The MCP listener is the one part of this process that answers the network, so it starts
+        # only on an explicit settings row — the same discipline as both delivery flags. Off, the
+        # operator gets no listener and no mystery port; on, the listener shares `serve`'s store
+        # and clients rather than opening a second set of credentials behind them, and
+        # `resolve_bind` inside it is what keeps it on loopback.
+        from papra_suite import mcp_server
+
+        listener_task = None
+        if mcp_server.mcp_listener_requested(store):
+            listener_task = asyncio.create_task(
+                mcp_server.run_mcp_listener(config, store, papra=papra, kreuzakt=kreuzakt,
+                                            stop=stop),
+                name="mcp")
+            tasks.append(listener_task)
+        else:
+            logger.info("mcp: listener disabled (set the %s setting to 1 to start it); "
+                        "tokens are minted with `papra-suite mcp-token --create` either way",
+                        mcp_server.MCP_ENABLED_SETTING)
+
+        dashboard_task = None
+        dashboard_error_cls = None
+        if getattr(config, "dashboard_enabled", False):
+            from papra_suite import dashboard
+
+            dashboard_error_cls = dashboard.DashboardListenerDied
+            dashboard_task = asyncio.create_task(
+                dashboard.run_dashboard_listener(
+                    config, store, papra=papra, kreuzakt=kreuzakt, stop=stop,
+                    on_mailbox_active=ensure_mailbox_poller,
+                    is_mailbox_polling=lambda mid: mid in polling_active),
+                name="dashboard")
+            tasks.append(dashboard_task)
+
+        watched_listeners = {task for task in (listener_task, dashboard_task) if task is not None}
+        for task in tasks:
+            if task not in watched_listeners:
+                _supervise(task, task.get_name())
+
+        def _watch_listener(task: asyncio.Task, *, error_cls: type[BaseException]) -> None:
+            """The listener's death ends the process; every other hosted task only logs.
+
+            A dead port beside a live `serve` is invisible from outside: `check` still prints
+            `mcp: enabled`, the app's own health endpoint still answers, and a container that
+            eventually stops with exit 0 cannot be restarted by a `restart: on-failure` policy.
+            So the listener's exit — raised OR returned — becomes `error_cls`, reaped below and
+            raised after the other tasks have been cancelled. The one exit that is not a death is
+            a clean return after a shutdown somebody else asked for.
+            """
+            def _on_done(done: asyncio.Task) -> None:
+                if done.cancelled():
+                    # Cancellation is only clean when THIS function started it. A listener that
+                    # cancelled itself, or let a `CancelledError` escape, is the same dead port
+                    # with a quieter traceback, so `reaping` — not the cancellation — says who
+                    # asked.
+                    if not reaping:
+                        fatal.append(error_cls(
+                            f"task {done.get_name()} was cancelled although nothing had asked it to"
+                            " stop"))
+                        logger.error("%s", fatal[-1])
+                        stop.set()
+                    return
+                error = done.exception()
+                # A raised exit is ALWAYS a death. A listener may set `stop` itself on the way
+                # out — that is how it brings the process down — so the flag cannot tell a
+                # requested shutdown from the listener's own failure; only the exception can. One
+                # clean return is not fatal: the listener saw a shutdown that somebody else asked
+                # for.
+                if error is None and stop.is_set():
+                    logger.info("task %s exited", done.get_name())
+                    return
+                fatal.append(_listener_death(done.get_name(), error, error_cls=error_cls))
+                logger.error("%s", fatal[-1])
+                stop.set()
+            task.add_done_callback(_on_done)
+
+        if listener_task is not None:
+            _watch_listener(listener_task, error_cls=mcp_server.McpListenerDied)
+        if dashboard_task is not None and dashboard_error_cls is not None:
+            _watch_listener(dashboard_task, error_cls=dashboard_error_cls)
+
+        stop_waiter = asyncio.create_task(stop.wait())
         await stop_waiter
     finally:
         # Set before the first `cancel()`, and read by the done-callbacks that run during the
         # gather below: everything cancelled from here on is the parent's own cleanup.
         reaping = True
-        stop_waiter.cancel()
+        if stop_waiter is not None:
+            stop_waiter.cancel()
         all_tasks = list(dict.fromkeys([*tasks, *poll_tasks.values()]))
         for task in all_tasks:
             task.cancel()
-        await asyncio.gather(stop_waiter, *all_tasks, return_exceptions=True)
+        to_gather = ([stop_waiter] if stop_waiter is not None else []) + all_tasks
+        if to_gather:
+            await asyncio.gather(*to_gather, return_exceptions=True)
         for client in built_clients:
             try:
                 await client.aclose()

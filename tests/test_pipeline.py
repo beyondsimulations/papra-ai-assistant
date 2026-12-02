@@ -1,5 +1,5 @@
 import asyncio
-import logging
+import json
 import sqlite3
 
 import pytest
@@ -253,12 +253,17 @@ async def test_sweep_enqueues_index_work_for_an_externally_uploaded_pdf(store):
 
 SERVE_ENV = {
     "PAPRA_ALLOWED_SENDERS": "sender@x.com",
-    "PAPRA_BASE_URL": "http://papra:1221", "PAPRA_API_KEY": "k",
-    "LLM_BASE_URL": "https://model.example.test", "LLM_API_KEY": "k",
-    "TITLE_MODEL": "t", "OCR_MODEL": "o", "ADMIN_PASSWORD": "p",
+    "PAPRA_BASE_URL": "http://papra:1221", "PAPRA_API_KEY": "papra-key-1",
+    "LLM_BASE_URL": "https://model.example.test", "LLM_API_KEY": "llm-key-1",
+    "TITLE_MODEL": "title-model", "OCR_MODEL": "ocr-model", "ADMIN_PASSWORD": "admin-password",
     "SWEEP_INTERVAL_S": "0",           # the sweep is tested above; here, the worker
     "PAPRA_KREUZAKT_URL": "http://kreuzakt.test",
 }
+
+
+def _stdout_json_logs(capsys) -> list[dict]:
+    """Parse JSON log lines emitted after `serve` installs `setup_logging()`."""
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
 
 
 async def test_serve_runs_the_index_worker(tmp_path, store):
@@ -330,7 +335,7 @@ class Tripwire:
         raise AssertionError(f"serve reached for {self.name}.{attr} instead of refusing")
 
 
-async def test_serve_refuses_two_writers_of_the_same_column(tmp_path, store, caplog):
+async def test_serve_refuses_two_writers_of_the_same_column(tmp_path, store, capsys):
     """Two writers of one column, refused at startup rather than debugged at 03:00.
 
     The refused pair is this suite's legacy OCR worker and this bridge — the two writers
@@ -377,10 +382,11 @@ async def test_serve_refuses_two_writers_of_the_same_column(tmp_path, store, cap
     assert "FROM jobs" not in message, message
     assert touched == []                     # neither service was asked for anything
     assert store.get_job(job_id).status == "pending"
-    assert any(record.levelno >= logging.ERROR for record in caplog.records)
+    logs = _stdout_json_logs(capsys)
+    assert any(entry.get("level") == "ERROR" for entry in logs), logs
 
 
-async def test_the_handover_window_with_no_writer_starts_and_says_so(tmp_path, store, caplog):
+async def test_the_handover_window_with_no_writer_starts_and_says_so(tmp_path, store, capsys):
     """The opposite combination is legitimate and temporary, so it must not be refused.
 
     Between `PAPRA_LEGACY_WORKERS=false` and the delivery flags there is a window where
@@ -398,8 +404,8 @@ async def test_the_handover_window_with_no_writer_starts_and_says_so(tmp_path, s
 
     assert store.settings_flag("legacy_workers") is False
     assert store.settings_flag("index_content_delivery") is False
-    errors = [record.getMessage() for record in caplog.records
-              if record.levelno >= logging.ERROR]
+    errors = [entry.get("message", "") for entry in _stdout_json_logs(capsys)
+              if entry.get("level") == "ERROR"]
     assert any("handover window" in message and "content" in message
                for message in errors), errors
 
@@ -436,7 +442,7 @@ async def test_serve_starts_no_legacy_worker_loops_once_the_writers_are_off(tmp_
 
 
 async def test_serve_refuses_a_content_flag_this_build_cannot_honour(tmp_path, store,
-                                                                    caplog, monkeypatch):
+                                                                    capsys, monkeypatch):
     """The one flag that must NOT be seeded as given, because honouring it costs text.
 
     `enqueue_index_job` stops the legacy OCR enqueue while content delivery is on —
@@ -455,7 +461,7 @@ async def test_serve_refuses_a_content_flag_this_build_cannot_honour(tmp_path, s
     await serve(config, stop=stop, store=store, papra=FakePapra(), kreuzakt=FakeKreuzakt())
 
     assert store.settings_flag("index_content_delivery") is False
-    messages = [record.getMessage() for record in caplog.records]
+    messages = [entry.get("message", "") for entry in _stdout_json_logs(capsys)]
     assert any("no content delivery path" in m for m in messages), messages
     # and the consequence the warning promises: the old writer is still enqueued
     _enqueue(store)

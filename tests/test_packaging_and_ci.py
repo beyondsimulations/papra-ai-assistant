@@ -286,10 +286,13 @@ def test_compose_production_contract_and_isolation():
     for key in (
         "PAPRA_ALLOWED_SENDERS",
         "PAPRA_MCP_URL",
+        "PAPRA_PUBLIC_URL",
         "PAPRA_INDEX_CONTENT_DELIVERY",
         "PAPRA_INDEX_METADATA_DELIVERY",
     ):
         assert key in suite_env, f"papra-suite missing env var {key}"
+    assert suite_env["PAPRA_PUBLIC_URL"] == "${PAPRA_PUBLIC_URL:-}"
+    assert suite_env["SWEEP_INTERVAL_S"] == "${SWEEP_INTERVAL_S:-0}"
 
     suite_ports = _extract_yaml_list(suite_block, "ports", indent=4)
     assert suite_ports == ["127.0.0.1:8080:8080", "127.0.0.1:8765:8765"]
@@ -341,6 +344,8 @@ def test_env_production_example_and_compose_load_cleanly_through_load_config():
     assert not missing, f".env.production.example missing variables from compose: {sorted(missing)}"
     assert "DOCUMENTS_CONTENT_EXTRACTION_ENABLED=false" in env_example
     assert env_values["PAPRA_MCP_URL"] == "https://atlas.example.ts.net:8765"
+    assert "PAPRA_PUBLIC_URL" in env_values
+    assert env_values["SWEEP_INTERVAL_S"] == "0"
     assert "421" in env_example
 
     services_block = _extract_yaml_block(compose, "services", indent=0)
@@ -360,6 +365,8 @@ def test_env_production_example_and_compose_load_cleanly_through_load_config():
     assert config.mcp_host == "0.0.0.0"
     assert config.mcp_port == 8765
     assert config.mcp_url == "https://atlas.example.ts.net:8765"
+    assert config.papra_public_url == ""
+    assert config.sweep_interval_s == 0
     assert config.approved_model_origin == "https://bifrost.example.ts.net"
     assert config.kreuzakt_base_url == "http://kreuzakt:3000"
 
@@ -375,7 +382,6 @@ def test_deployment_runbook_covers_operations_without_raw_sql_queries():
         "127.0.0.1:8080",
         "127.0.0.1:8765",
         "papra-suite mcp --enable --allow-nonloopback --yes-i-mean-it",
-        "docker compose -f compose.production.yml restart papra-suite",
         "Funnel",
         "Bifrost",
         "papra-suite model-preflight",
@@ -391,15 +397,35 @@ def test_deployment_runbook_covers_operations_without_raw_sql_queries():
         "Mattermost",
         "papra-suite orgs add --papra-org-id",
         "backfill",
+        "SWEEP_INTERVAL_S=0",
+        "SWEEP_INTERVAL_S=300",
     ):
         assert required in runbook, (
             f"docs/deployment.md missing required operational detail: {required!r}"
         )
 
+    # Step 1.1 must list PAPRA_MCP_URL and BIFROST_API_KEY alongside the other placeholders.
+    step1_match = re.search(r"## 1\. First-Time Deploy.*?(?=\n## 2\.)", runbook, re.S)
+    assert step1_match is not None, "missing Section 1"
+    step1 = step1_match.group(0)
+    assert "PAPRA_MCP_URL" in step1
+    assert "BIFROST_API_KEY" in step1
+
+    # Section 3 (Tailscale & MCP) must use `up -d --force-recreate papra-suite` so `.env` reloads
+    # AND `serve` restarts to pick up `mcp --enable` even when `.env` has not changed since Step 1.
+    sec3_match = re.search(r"## 3\. Tailscale Exposure.*?(?=\n## 4\.)", runbook, re.S)
+    assert sec3_match is not None, "missing Section 3"
+    sec3 = sec3_match.group(0)
+    assert "docker compose -f compose.production.yml up -d --force-recreate papra-suite" in sec3
+    assert "docker compose -f compose.production.yml restart papra-suite" not in sec3
+    assert "PAPRA_MCP_URL" in sec3
+
     # Ordering checks for critical runbook steps.
     assert runbook.index("papra-suite orgs add --papra-org-id") < runbook.index(
         "papra-suite backfill --limit 10"
     )
+    assert runbook.index("SWEEP_INTERVAL_S=0") < runbook.index("SWEEP_INTERVAL_S=300")
+    assert runbook.index("papra-suite backfill --limit 10") < runbook.index("SWEEP_INTERVAL_S=300")
     assert runbook.index("chown -R 1000:1000 /tmp/papra-restore-check") < runbook.index(
         "papra-suite check && papra-suite ledger --status"
     )
@@ -407,7 +433,8 @@ def test_deployment_runbook_covers_operations_without_raw_sql_queries():
         "VACUUM INTO '/app/data/state-backup.db'"
     )
 
-    # Pre-Launch Archive Checklist step 6 must instruct `up -d` (not `restart`) for .env changes.
+    # Pre-Launch Archive Checklist step 6 must instruct `up -d` (not `restart`) for .env changes
+    # and raise SWEEP_INTERVAL_S=300 after backfill completes.
     step6_match = re.search(
         r"6\.\s+\*\*Reconcile & enable delivery\*\*:(.*?)(?=\n7\.\s|\Z)", runbook, re.S
     )
@@ -415,10 +442,25 @@ def test_deployment_runbook_covers_operations_without_raw_sql_queries():
     step6 = step6_match.group(1)
     assert "PAPRA_INDEX_CONTENT_DELIVERY=true" in step6
     assert "PAPRA_INDEX_METADATA_DELIVERY=true" in step6
+    assert "SWEEP_INTERVAL_S=300" in step6
     assert "docker compose -f compose.production.yml up -d" in step6
     assert "does not reload `.env`" in step6
     assert "restart," not in step6
     assert "docker compose -f compose.production.yml restart" not in step6
+
+    # Pre-Launch Archive Checklist step 7 must activate mailboxes via Dashboard while serve holds
+    # instance_lock, warn that CLI activate is offline-only (`serve_running`), and note `up -d`
+    # for PAPRA_ALLOWED_SENDERS changes.
+    step7_match = re.search(r"7\.\s+\*\*Activate mail.*?\*\*:(.*)\Z", runbook, re.S)
+    assert step7_match is not None, "missing Pre-Launch Archive Checklist step 7"
+    step7 = step7_match.group(1)
+    assert "/mailboxes" in step7
+    assert "Activate" in step7
+    assert "papra-suite mailboxes activate" in step7
+    assert "serve_running" in step7
+    assert "instance_lock" in step7
+    assert "PAPRA_ALLOWED_SENDERS" in step7
+    assert "docker compose -f compose.production.yml up -d" in step7
 
     # No raw SELECT/INSERT/UPDATE/DELETE SQL queries handed to operators.
     assert not re.search(r"sqlite3\b[^\n]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b", runbook, re.I)

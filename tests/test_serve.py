@@ -1018,3 +1018,122 @@ async def test_serve_runs_without_legacy_llm_config_when_legacy_workers_false(
     assert "index-worker" in names
     assert not _dangling_serve_tasks()
     store.close()
+
+
+async def test_serve_initializes_logging_and_redaction_before_startup_checks(
+        tmp_path, monkeypatch, capsys):
+    """setup_logging() and register_config_secrets(config) must run BEFORE
+    content_writer_conflict and the handover-window error log so startup logs
+    are JSON-formatted and secret-redacted."""
+    import json
+    import logging
+
+    import papra_suite.logging_setup as logging_setup_mod
+    import papra_suite.pipeline as pipeline_mod
+
+    events: list[str] = []
+    real_setup_logging = logging_setup_mod.setup_logging
+    real_register = logging_setup_mod.register_config_secrets
+    real_conflict = pipeline_mod.content_writer_conflict
+
+    def spy_setup_logging(store=None):
+        events.append("setup_logging")
+        return real_setup_logging(store)
+
+    def spy_register(cfg):
+        events.append("register_config_secrets")
+        return real_register(cfg)
+
+    def spy_conflict(delivery, legacy):
+        events.append("content_writer_conflict")
+        return real_conflict(delivery, legacy)
+
+    monkeypatch.setattr(logging_setup_mod, "setup_logging", spy_setup_logging)
+    monkeypatch.setattr(logging_setup_mod, "register_config_secrets", spy_register)
+    monkeypatch.setattr(pipeline_mod, "content_writer_conflict", spy_conflict)
+
+    config = load_config({
+        **BASE_ENV,
+        "DATA_DIR": str(tmp_path),
+        "PAPRA_API_KEY": "papra-secret-startup-check",
+        "LLM_API_KEY": "llm-secret-startup-check",
+        "ADMIN_PASSWORD": "admin-secret-startup-check",
+        "PAPRA_LEGACY_WORKERS": "false",
+        "PAPRA_INDEX_CONTENT_DELIVERY": "false",
+    })
+    store = Store(tmp_path / "state.db")
+    store.migrate()
+    stop = asyncio.Event()
+    stop.set()
+
+    root = logging.getLogger()
+    saved_handlers, saved_level = list(root.handlers), root.level
+    try:
+        await serve(config, stop=stop, store=store)
+    finally:
+        root.handlers[:] = saved_handlers
+        root.setLevel(saved_level)
+        store.close()
+
+    assert events.index("setup_logging") < events.index("content_writer_conflict")
+    assert events.index("register_config_secrets") < events.index("content_writer_conflict")
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    parsed = [json.loads(line) for line in lines]
+    assert any(
+        entry.get("level") == "ERROR" and "no content writer" in entry.get("message", "")
+        for entry in parsed
+    ), parsed
+
+
+async def test_serve_closes_owned_store_on_content_writer_conflict(tmp_path, monkeypatch):
+    """When serve opens its own Store (store=None) and content_writer_conflict
+    raises, it must close that owned store cleanly before re-raising; an
+    injected store must remain open."""
+    import logging
+
+    import papra_suite.pipeline as pipeline_mod
+    from papra_suite.pipeline import ContentWriterConflict
+
+    closed_stores: list[Store] = []
+    real_store_cls = pipeline_mod.Store
+
+    class TrackingStore(real_store_cls):
+        def close(self) -> None:
+            closed_stores.append(self)
+            super().close()
+
+    monkeypatch.setattr(pipeline_mod, "Store", TrackingStore)
+
+    config = load_config({
+        **BASE_ENV,
+        "DATA_DIR": str(tmp_path),
+        "PAPRA_API_KEY": "papra-secret-conflict",
+        "LLM_API_KEY": "llm-secret-conflict",
+        "ADMIN_PASSWORD": "admin-secret-conflict",
+        "PAPRA_LEGACY_WORKERS": "true",
+        "PAPRA_INDEX_CONTENT_DELIVERY": "true",
+    })
+
+    root = logging.getLogger()
+    saved_handlers, saved_level = list(root.handlers), root.level
+    try:
+        # Owned store (store=None) MUST be closed on conflict.
+        with pytest.raises(ContentWriterConflict):
+            await serve(config, stop=asyncio.Event())
+        assert len(closed_stores) == 1
+
+        # Injected store MUST NOT be closed on conflict.
+        injected = TrackingStore(tmp_path / "injected.db")
+        injected.migrate()
+        closed_before = len(closed_stores)
+        try:
+            with pytest.raises(ContentWriterConflict):
+                await serve(config, stop=asyncio.Event(), store=injected)
+            assert len(closed_stores) == closed_before
+            assert injected.settings_flag("index_content_delivery") is True
+        finally:
+            injected.close()
+    finally:
+        root.handlers[:] = saved_handlers
+        root.setLevel(saved_level)

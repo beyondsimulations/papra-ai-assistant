@@ -7,8 +7,9 @@ with `compose.production.yml` and Bifrost model routing.
 
 1. Copy `.env.production.example` to `.env`, set `chmod 600 .env`, and fill all
    required values (`PAPRA_NETWORK`, `PAPRA_BASE_URL`, `PAPRA_API_KEY`,
-   `ADMIN_PASSWORD`, `PAPRA_APPROVED_MODEL_ORIGIN`, `BIFROST_BASE_URL`, and
-   model names).
+   `ADMIN_PASSWORD`, `PAPRA_APPROVED_MODEL_ORIGIN`, `BIFROST_BASE_URL`,
+   `BIFROST_API_KEY`, `PAPRA_MCP_URL`, and model names; optionally set
+   `PAPRA_PUBLIC_URL` for clickable MCP `open_document` links).
 2. Ensure `/app/data` inside `suite-data` is owned by the non-root runtime user
    (`1000:1000`) before first start (especially if migrating an existing volume):
 
@@ -52,15 +53,18 @@ content delivery.
   the container binds `PAPRA_MCP_HOST=0.0.0.0` so host port forwarding can reach
   it, while `compose.production.yml` publishes `127.0.0.1:8765:8765` so Atlas
   remains loopback-only (unreachable from LAN). Enable MCP explicitly with
-  `--allow-nonloopback --yes-i-mean-it`, restart `papra-suite` so `serve` picks
-  up the listener, mint per-client bearer tokens with `papra-suite mcp-token
-  --create`, and publish privately via `tailscale serve` matching
-  `PAPRA_MCP_URL` (never Funnel):
+  `--allow-nonloopback --yes-i-mean-it`, recreate `papra-suite` with
+  `up -d --force-recreate papra-suite` (which reloads `.env` such as
+  `PAPRA_MCP_URL` and always restarts `serve` to pick up `mcp --enable`, even
+  when `.env` did not change since Step 1; `docker compose restart` does not
+  reload `.env`), mint per-client bearer tokens with
+  `papra-suite mcp-token --create`, and publish privately via `tailscale serve`
+  matching `PAPRA_MCP_URL` (never Funnel):
 
   ```bash
   docker compose -f compose.production.yml exec papra-suite \
     papra-suite mcp --enable --allow-nonloopback --yes-i-mean-it
-  docker compose -f compose.production.yml restart papra-suite
+  docker compose -f compose.production.yml up -d --force-recreate papra-suite
   tailscale serve --bg --https=8765 http://127.0.0.1:8765
   ```
 
@@ -137,26 +141,36 @@ Host monitoring **outside Atlas** so a host outage still alerts:
    originals) and `papra-suite` state before changing delivery flags.
 2. **Model preflight**: run `papra-suite model-preflight` and confirm Bifrost
    routing is `approved`.
-3. **Register organisations**: opt each target Papra organisation into the suite
-   explicitly before backfilling:
+3. **Register organisations**: keep `SWEEP_INTERVAL_S=0` in `.env` during
+   organisation registration, sample review, and full backfill so the background
+   sweep cannot bypass `backfill --limit 10` or enroll existing archive
+   documents without `name_protected=1`. Opt each target Papra organisation into
+   the suite explicitly before backfilling:
 
    ```bash
    docker compose -f compose.production.yml exec papra-suite \
      papra-suite orgs add --papra-org-id <org_id> --name "<Name>"
    ```
 
-4. **German PDF sample review**: run a small bounded `backfill` batch
-   (`papra-suite backfill --limit 10`) with delivery flags still `false`, then
-   inspect extracted German OCR text, Umlauts, dates, and titles on real archive
-   samples.
-5. **Full archive backfill**: run `papra-suite backfill` across the corpus and
-   monitor progress with `papra-suite check` and `papra-suite ledger --status`.
+4. **German PDF sample review**: with `SWEEP_INTERVAL_S=0` and delivery flags
+   still `false`, run a small bounded `backfill` batch
+   (`papra-suite backfill --limit 10`), then inspect extracted German OCR text,
+   Umlauts, dates, and titles on real archive samples.
+5. **Full archive backfill**: with `SWEEP_INTERVAL_S=0` still set, run
+   `papra-suite backfill` across the corpus and monitor progress with
+   `papra-suite check` and `papra-suite ledger --status`.
 6. **Reconcile & enable delivery**: confirm `extraction-empty` and failed jobs
-   are acceptable, set `PAPRA_INDEX_CONTENT_DELIVERY=true` (and
-   `PAPRA_INDEX_METADATA_DELIVERY=true` when ready) in `.env`, recreate the
+   are acceptable, set `PAPRA_INDEX_CONTENT_DELIVERY=true` and
+   `SWEEP_INTERVAL_S=300` (plus `PAPRA_INDEX_METADATA_DELIVERY=true` when ready)
+   in `.env` once backfill has enrolled the existing archive, recreate the
    container with `docker compose -f compose.production.yml up -d`
    (`docker compose restart` does not reload `.env`), and verify convergence via
    `papra-suite check`.
 7. **Activate mail all-at-once**: configure mailboxes (`papra-suite mailboxes add`
-   and `papra-suite mailboxes test`), verify `PAPRA_ALLOWED_SENDERS`, and
-   activate mail ingestion once archive backfill and reconciliation are clean.
+   and `papra-suite mailboxes test`), verify `PAPRA_ALLOWED_SENDERS` (updating
+   `PAPRA_ALLOWED_SENDERS` in `.env` requires recreating the container with
+   `docker compose -f compose.production.yml up -d`), and once archive backfill
+   and reconciliation are clean, activate mailboxes via the Dashboard
+   (`/mailboxes` → **Activate**) while `serve` is running. Note that CLI
+   `papra-suite mailboxes activate` is offline-only and returns `serve_running`
+   while `serve` holds `instance_lock`.

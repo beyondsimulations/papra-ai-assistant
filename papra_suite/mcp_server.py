@@ -1267,10 +1267,14 @@ async def run_mcp_listener(config, store: Store, *, papra=None, kreuzakt=None,
                 logger.exception("mcp: a read-only view would not close cleanly")
 
     try:
+        papra_link_base = (
+            getattr(config, "papra_public_url", "")
+            or getattr(config, "papra_base_url", None)
+        )
         app = build_mcp_app(ledger, papra_view, kreuzakt_view, url=config.mcp_url,
                             host=bind.host, port=bind.port,
                             limits=SearchLimits.from_config(config),
-                            papra_base_url=getattr(config, "papra_base_url", None))
+                            papra_base_url=papra_link_base)
     except BaseException:
         _close_ledger()
         await _close_clients()

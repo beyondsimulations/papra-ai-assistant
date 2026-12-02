@@ -65,6 +65,7 @@ class AppConfig:
     mcp_port: int
     dashboard_enabled: bool = False
     dashboard_cookie_secure: bool = False
+    papra_public_url: str = ""
 
 
 DEFAULT_BIND = "127.0.0.1:8080"
@@ -553,4 +554,5 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         mcp_port=_port_env(env, "PAPRA_MCP_PORT", 8765),
         dashboard_enabled=_bool_env(env, "PAPRA_DASHBOARD_ENABLED", False),
         dashboard_cookie_secure=_bool_env(env, "DASHBOARD_COOKIE_SECURE", False),
+        papra_public_url=_optional_base_url(env, "PAPRA_PUBLIC_URL", ""),
     )

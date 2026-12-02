@@ -822,3 +822,46 @@ def test_legacy_llm_vars_still_required_when_legacy_workers_is_true_or_unset(
 
     with pytest.raises(ConfigError, match=missing_var):
         load_config(env)
+
+
+# --- optional PAPRA_PUBLIC_URL ------------------------------------------------------------
+
+
+def test_papra_public_url_defaults_empty_and_normalizes_valid_urls():
+    default_cfg = load_config(BASE_ENV)
+    assert default_cfg.papra_public_url == ""
+
+    blank_cfg = load_config({**BASE_ENV, "PAPRA_PUBLIC_URL": "   "})
+    assert blank_cfg.papra_public_url == ""
+
+    https_cfg = load_config({**BASE_ENV, "PAPRA_PUBLIC_URL": "https://papra.example.ts.net/"})
+    assert https_cfg.papra_public_url == "https://papra.example.ts.net"
+
+    port_cfg = load_config({**BASE_ENV, "PAPRA_PUBLIC_URL": "https://papra.example.ts.net:8443/"})
+    assert port_cfg.papra_public_url == "https://papra.example.ts.net:8443"
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "papra.example.ts.net",
+        "https://",
+        "https://papra.example.ts.net/app",
+        "https://papra.example.ts.net:0",
+        "https://papra.example.ts.net:99999",
+        "https://my host.example.ts.net",
+    ],
+)
+def test_papra_public_url_rejects_malformed_urls(bad_url):
+    with pytest.raises(ConfigError, match="PAPRA_PUBLIC_URL"):
+        load_config({**BASE_ENV, "PAPRA_PUBLIC_URL": bad_url})
+
+
+def test_papra_public_url_rejects_credentials_and_query_without_echoing_secrets():
+    with pytest.raises(ConfigError, match="PAPRA_PUBLIC_URL") as exc_info:
+        load_config({**BASE_ENV, "PAPRA_PUBLIC_URL": "https://user:topsecret@papra.example.ts.net"})
+    assert "topsecret" not in str(exc_info.value)
+
+    with pytest.raises(ConfigError, match="PAPRA_PUBLIC_URL") as exc_info:
+        load_config({**BASE_ENV, "PAPRA_PUBLIC_URL": "https://papra.example.ts.net?token=secret99"})
+    assert "secret99" not in str(exc_info.value)

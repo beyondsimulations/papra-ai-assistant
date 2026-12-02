@@ -27,6 +27,7 @@ services:
       PAPRA_KREUZAKT_URL: "http://kreuzakt:3000"
       PAPRA_APPROVED_MODEL_ORIGIN: "${PAPRA_APPROVED_MODEL_ORIGIN:?Set approved HTTPS model origin (e.g. your Bifrost URL)}"
       PAPRA_BASE_URL: "${PAPRA_BASE_URL:?Set internal Papra base URL (e.g. http://papra:1221)}"
+      PAPRA_PUBLIC_URL: "${PAPRA_PUBLIC_URL:-}"
       PAPRA_API_KEY: "${PAPRA_API_KEY:?Set Papra API key}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Set dashboard admin password}"
       PAPRA_ALLOWED_SENDERS: "${PAPRA_ALLOWED_SENDERS:-}"
@@ -36,7 +37,10 @@ services:
       PAPRA_CONTENT_SHRINK_POLICY: "${PAPRA_CONTENT_SHRINK_POLICY:-refuse}"
       PAPRA_CONTENT_SHRINK_RATIO: "${PAPRA_CONTENT_SHRINK_RATIO:-0.5}"
       PAPRA_MAX_DOCUMENT_BYTES: "${PAPRA_MAX_DOCUMENT_BYTES:-104857600}"
-      SWEEP_INTERVAL_S: "${SWEEP_INTERVAL_S:-300}"
+      # Keep sweep disabled (0) during initial sample review and backfill so it
+      # cannot bypass `backfill --limit 10` or enroll existing archive documents
+      # without `name_protected=1`. Raise to 300 in `.env` after backfill completes.
+      SWEEP_INTERVAL_S: "${SWEEP_INTERVAL_S:-0}"
     volumes:
       - suite-data:/app/data
     ports:
