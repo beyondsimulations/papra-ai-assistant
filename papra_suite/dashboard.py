@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
 import logging
 import sqlite3
@@ -1214,6 +1215,9 @@ async def run_dashboard_listener(
     )
     kwargs = dashboard_uvicorn_kwargs(config)
     server = uvicorn.Server(uvicorn.Config(app, **kwargs))
+    # Let run_serve's SIGTERM/SIGINT handlers drive clean stop.set() shutdown
+    # instead of uvicorn capturing signals inside Server.serve().
+    server.capture_signals = contextlib.nullcontext
     serving = asyncio.create_task(
         _serve_guarded(server, kwargs["host"], kwargs["port"]),
         name="dashboard-uvicorn",

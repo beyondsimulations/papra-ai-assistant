@@ -1,0 +1,70 @@
+# Production Compose stack for Atlas (papra-suite + isolated Kreuzakt).
+#
+# IMPORTANT — Papra container requirement:
+# Set `DOCUMENTS_CONTENT_EXTRACTION_ENABLED=false` on the Papra container itself
+# (NOT `CONTENT_EXTRACTION_ENABLED`) so Papra's built-in OCR does not race with
+# Kreuzakt content delivery.
+
+services:
+  papra-suite:
+    build: .
+    user: "1000:1000"
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      DATA_DIR: /app/data
+      PAPRA_LEGACY_WORKERS: "false"
+      PAPRA_DASHBOARD_ENABLED: "true"
+      # Container listeners bind 0.0.0.0 so Docker bridge port forwarding can
+      # reach them; host `ports:` below bind 127.0.0.1 only so Atlas stays
+      # unreachable from the LAN (expose privately via `tailscale serve`).
+      DASHBOARD_BIND: "0.0.0.0:8080"
+      PAPRA_MCP_HOST: "0.0.0.0"
+      PAPRA_MCP_PORT: "8765"
+      PAPRA_KREUZAKT_URL: "http://kreuzakt:3000"
+      PAPRA_APPROVED_MODEL_ORIGIN: "${PAPRA_APPROVED_MODEL_ORIGIN:?Set approved HTTPS model origin (e.g. your Bifrost URL)}"
+      PAPRA_BASE_URL: "${PAPRA_BASE_URL:?Set internal Papra base URL (e.g. http://papra:1221)}"
+      PAPRA_API_KEY: "${PAPRA_API_KEY:?Set Papra API key}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Set dashboard admin password}"
+      PAPRA_ALLOWED_SENDERS: "${PAPRA_ALLOWED_SENDERS:-}"
+      PAPRA_MCP_URL: "${PAPRA_MCP_URL:-}"
+      PAPRA_INDEX_CONTENT_DELIVERY: "${PAPRA_INDEX_CONTENT_DELIVERY:-false}"
+      PAPRA_INDEX_METADATA_DELIVERY: "${PAPRA_INDEX_METADATA_DELIVERY:-false}"
+      PAPRA_CONTENT_SHRINK_POLICY: "${PAPRA_CONTENT_SHRINK_POLICY:-refuse}"
+      PAPRA_CONTENT_SHRINK_RATIO: "${PAPRA_CONTENT_SHRINK_RATIO:-0.5}"
+      PAPRA_MAX_DOCUMENT_BYTES: "${PAPRA_MAX_DOCUMENT_BYTES:-104857600}"
+      SWEEP_INTERVAL_S: "${SWEEP_INTERVAL_S:-300}"
+    volumes:
+      - suite-data:/app/data
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8765:8765"
+    networks: [indexnet, papra]
+
+  # Kreuzakt has NO authentication: never add a `ports:` key and keep it on
+  # `indexnet` only so papra-suite is its sole caller.
+  kreuzakt:
+    image: ghcr.io/anaisbetts/kreuzakt@sha256:4a0109d03d663338fd967662aa0151ec7684d2ba31cdfd12f1bf4f3901b1cd8d
+    platform: linux/amd64
+    restart: unless-stopped
+    environment:
+      DATA_DIR: /data
+      OCR_VLM_BASE_URL: "${BIFROST_BASE_URL:?Set Bifrost OpenAI-compatible /v1 URL}"
+      OPENAI_BASE_URL: "${BIFROST_BASE_URL:?Set Bifrost OpenAI-compatible /v1 URL}"
+      OCR_VLM_API_KEY: "${BIFROST_API_KEY:-}"
+      OPENAI_API_KEY: "${BIFROST_API_KEY:-}"
+      OCR_VLM_MODEL: "${BIFROST_OCR_MODEL:-}"
+      METADATA_LLM_MODEL: "${BIFROST_TEXT_MODEL:-}"
+    volumes:
+      - kreuzakt-data:/data
+    networks: [indexnet]
+
+volumes:
+  suite-data:
+  kreuzakt-data:
+
+networks:
+  indexnet:
+  papra:
+    external: true
+    name: ${PAPRA_NETWORK:?Set existing Papra Docker network name}

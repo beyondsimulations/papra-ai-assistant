@@ -1276,6 +1276,9 @@ async def run_mcp_listener(config, store: Store, *, papra=None, kreuzakt=None,
         await _close_clients()
         raise
     server = uvicorn.Server(uvicorn.Config(app, **uvicorn_config_kwargs(bind)))
+    # Let run_serve's SIGTERM/SIGINT handlers drive clean stop.set() shutdown
+    # instead of uvicorn capturing signals inside Server.serve().
+    server.capture_signals = contextlib.nullcontext
     serving = asyncio.create_task(_serve_guarded(server, bind), name="mcp-uvicorn")
     # `starting`, not `listening`: nothing is bound yet at this line, and the everyday death is a
     # port somebody else holds. uvicorn's own logger writes "Uvicorn running on …" once the socket
@@ -1308,6 +1311,7 @@ async def run_mcp_listener(config, store: Store, *, papra=None, kreuzakt=None,
                 await asyncio.wait_for(asyncio.shield(serving), timeout=10.0)
             except (TimeoutError, asyncio.CancelledError):  # noqa: B039 - deliberate
                 serving.cancel()
+                await asyncio.gather(serving, return_exceptions=True)
             except Exception:  # noqa: BLE001 - the process is leaving; a stuck listener says so loudly
                 logger.exception("mcp: the listener did not shut down cleanly")
         # The views live and die with the listener: `serve`'s own store and clients are untouched,
