@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -449,6 +450,20 @@ def _migration_010_content_conflicts(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE index_ledger ADD COLUMN content_conflict_new_sha TEXT")
 
 
+def _migration_011_routing_rules(conn: sqlite3.Connection) -> None:
+    """011: tag-based mail routing rules mapping tags to local organisations."""
+    conn.execute(
+        """
+        CREATE TABLE routing_rules (
+            id TEXT PRIMARY KEY,
+            tag TEXT NOT NULL UNIQUE,
+            org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+
+
 MIGRATIONS = [
     _migration_001_initial,
     _migration_002_ingest_events,
@@ -460,6 +475,7 @@ MIGRATIONS = [
     _migration_008_activation_boundary,
     _migration_009_epoch_block,
     _migration_010_content_conflicts,
+    _migration_011_routing_rules,
 ]
 
 # The closed set of outcomes worth recording. A sixth value must be added here
@@ -522,6 +538,32 @@ class Org:
     id: str
     papra_org_id: str
     name: str
+
+
+ROUTING_TAG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
+
+
+def normalize_routing_tag(raw: str) -> str:
+    """Normalize a user-supplied routing tag or raise ValueError('invalid_routing_tag')."""
+    if not isinstance(raw, str):
+        raise ValueError("invalid_routing_tag")
+    tag = raw.strip()
+    if tag.startswith("[") and tag.endswith("]"):
+        tag = tag[1:-1]
+    elif tag.startswith(("#", "+")):
+        tag = tag[1:]
+    tag = tag.lower()
+    if not ROUTING_TAG_PATTERN.fullmatch(tag):
+        raise ValueError("invalid_routing_tag")
+    return tag
+
+
+@dataclass(frozen=True)
+class RoutingRule:
+    id: str
+    tag: str
+    org_id: str
+    created_at: str
 
 
 @dataclass
@@ -1570,6 +1612,68 @@ class Store:
                 "SELECT * FROM orgs WHERE papra_org_id = ?", (papra_org_id,)
             ).fetchone()
         return Org(row["id"], row["papra_org_id"], row["name"]) if row else None
+
+    # -- routing rules --------------------------------------------------------
+
+    def add_routing_rule(self, tag: str, org_id: str) -> RoutingRule:
+        normalized = normalize_routing_tag(tag)
+        rule_id = uuid.uuid4().hex
+        created_at = _now()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                org_row = self._conn.execute(
+                    "SELECT 1 FROM orgs WHERE id = ?", (org_id,)
+                ).fetchone()
+                if org_row is None:
+                    raise ValueError("unknown_local_organisation")
+                try:
+                    self._conn.execute(
+                        "INSERT INTO routing_rules (id, tag, org_id, created_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (rule_id, normalized, org_id, created_at),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    msg = str(exc).lower()
+                    if (
+                        code == getattr(sqlite3, "SQLITE_CONSTRAINT_FOREIGNKEY", 787)
+                        or "foreign key" in msg
+                    ):
+                        raise ValueError("unknown_local_organisation") from exc
+                    if (
+                        code == getattr(sqlite3, "SQLITE_CONSTRAINT_UNIQUE", 2067)
+                        or "unique" in msg
+                    ):
+                        raise ValueError("routing_tag_exists") from exc
+                    raise
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+        return RoutingRule(id=rule_id, tag=normalized, org_id=org_id, created_at=created_at)
+
+    def list_routing_rules(self) -> list[RoutingRule]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, tag, org_id, created_at FROM routing_rules ORDER BY tag ASC"
+            ).fetchall()
+        return [
+            RoutingRule(
+                id=row["id"],
+                tag=row["tag"],
+                org_id=row["org_id"],
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    def delete_routing_rule(self, rule_id: str) -> bool:
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "DELETE FROM routing_rules WHERE id = ?", (rule_id,)
+            )
+        return cursor.rowcount > 0
 
     # -- mailboxes ------------------------------------------------------------
 

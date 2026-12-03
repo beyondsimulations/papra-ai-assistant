@@ -2326,3 +2326,199 @@ async def test_responsive_table_wraps_and_action_drawers_across_pages(tmp_path):
             )
     finally:
         store.close()
+
+
+# --- Routing Tags UI & CRUD routes on /mailboxes -----------------------------
+
+
+async def test_mailboxes_routing_tags_crud_csrf_auth_and_xss_escaping(tmp_path):
+    from papra_suite.dashboard import build_dashboard_app
+
+    config = _make_config(tmp_path)
+    store = _make_store(tmp_path)
+    xss_org_name = '<script>alert("route-xss")</script>'
+    org_uni_id = store.create_org(papra_org_id="org_uni", name=xss_org_name)
+    org_tax_id = store.create_org(papra_org_id="org_tax", name="Taxes")
+
+    try:
+        app = build_dashboard_app(config, store, fail_delay_s=0.0)
+        async with _client_for(app) as client:
+            # Unauthenticated POSTs rejected with 401
+            assert (await client.post("/routing/create", data={})).status_code == 401
+            assert (await client.post("/routing/rule1/delete", data={})).status_code == 401
+
+            csrf = await _login(client)
+
+            # /mailboxes renders Routing Tags section and Add Routing Tag form
+            page = await client.get("/mailboxes")
+            assert page.status_code == 200
+            assert "Routing Tags" in page.text
+            assert 'action="/routing/create"' in page.text
+            assert 'name="tag"' in page.text
+            assert 'name="org_id"' in page.text
+            assert "Add Routing Tag" in page.text
+
+            # CSRF required on create
+            no_csrf = await client.post(
+                "/routing/create", data={"tag": "uni", "org_id": org_uni_id}
+            )
+            assert no_csrf.status_code == 403
+            forged_csrf = await client.post(
+                "/routing/create",
+                data={"csrf_token": "forged", "tag": "uni", "org_id": org_uni_id},
+            )
+            assert forged_csrf.status_code == 403
+            assert store.list_routing_rules() == []
+
+            # Create success (normalizes [Uni] -> uni)
+            created = await client.post(
+                "/routing/create",
+                data={"csrf_token": csrf, "tag": "[Uni]", "org_id": org_uni_id},
+            )
+            assert created.status_code == 303
+            assert created.headers["location"] == "/mailboxes?msg=routing_created"
+            rules = store.list_routing_rules()
+            assert len(rules) == 1
+            rule = rules[0]
+            assert rule.tag == "uni" and rule.org_id == org_uni_id
+
+            # Duplicate rejected
+            dup = await client.post(
+                "/routing/create",
+                data={"csrf_token": csrf, "tag": "#UNI", "org_id": org_tax_id},
+            )
+            assert dup.status_code == 303
+            assert dup.headers["location"] == "/mailboxes?msg=routing_tag_exists"
+
+            # Invalid tag rejected
+            invalid = await client.post(
+                "/routing/create",
+                data={"csrf_token": csrf, "tag": "bad tag!", "org_id": org_tax_id},
+            )
+            assert invalid.status_code == 303
+            assert invalid.headers["location"] == "/mailboxes?msg=invalid_routing_tag"
+
+            # Unknown org rejected
+            unknown_org = await client.post(
+                "/routing/create",
+                data={"csrf_token": csrf, "tag": "taxes", "org_id": "missing_org"},
+            )
+            assert unknown_org.status_code == 303
+            assert unknown_org.headers["location"] == "/mailboxes?msg=unknown_local_organisation"
+
+            # Render /mailboxes with routing rule: table wrapped in .table-wrap,
+            # shows +tag, [tag], #tag, Remove button, and strictly escapes XSS org name
+            populated = await client.get("/mailboxes?msg=routing_created")
+            assert populated.status_code == 200
+            body = populated.text
+            assert "Routing tag created." in body
+            assert '<div class="table-wrap"><table' in body
+            assert "+uni" in body and "[uni]" in body and "#uni" in body
+            assert f'action="/routing/{rule.id}/delete"' in body
+            assert xss_org_name not in body
+            assert html_mod.escape(xss_org_name, quote=True) in body
+
+            # CSRF required on delete
+            del_no_csrf = await client.post(f"/routing/{rule.id}/delete", data={})
+            assert del_no_csrf.status_code == 403
+            del_forged = await client.post(
+                f"/routing/{rule.id}/delete", data={"csrf_token": "forged"}
+            )
+            assert del_forged.status_code == 403
+            assert len(store.list_routing_rules()) == 1
+
+            # Delete unknown rule -> unknown_routing_rule
+            del_unknown = await client.post(
+                "/routing/nonexistent/delete", data={"csrf_token": csrf}
+            )
+            assert del_unknown.status_code == 303
+            assert del_unknown.headers["location"] == "/mailboxes?msg=unknown_routing_rule"
+
+            # Delete existing rule -> routing_deleted
+            del_ok = await client.post(
+                f"/routing/{rule.id}/delete", data={"csrf_token": csrf}
+            )
+            assert del_ok.status_code == 303
+            assert del_ok.headers["location"] == "/mailboxes?msg=routing_deleted"
+            assert store.list_routing_rules() == []
+
+            # Clarified invalid_routing_tag flash copy
+            invalid_flash = await client.get("/mailboxes?msg=invalid_routing_tag")
+            assert (
+                "Invalid routing tag: use 1–32 letters, digits, hyphens, or underscores, "
+                "starting with a letter or digit."
+            ) in invalid_flash.text
+    finally:
+        store.close()
+
+
+async def test_mailboxes_routing_empty_orgs_and_xss_in_papra_org_id(tmp_path):
+    from papra_suite.dashboard import build_dashboard_app
+
+    config = _make_config(tmp_path)
+    store = _make_store(tmp_path)
+    try:
+        app = build_dashboard_app(config, store, fail_delay_s=0.0)
+        async with _client_for(app) as client:
+            csrf = await _login(client)
+
+            # Empty org list: renders placeholder option and rejects empty org_id cleanly
+            empty_page = await client.get("/mailboxes")
+            assert empty_page.status_code == 200
+            assert '<option value="">-- Add an organisation first --</option>' in empty_page.text
+
+            empty_submit = await client.post(
+                "/routing/create",
+                data={"csrf_token": csrf, "tag": "uni", "org_id": ""},
+            )
+            assert empty_submit.status_code == 303
+            assert empty_submit.headers["location"] == "/mailboxes?msg=unknown_local_organisation"
+
+            # XSS payload inside papra_org_id is strictly escaped in Routing Tags table & select
+            xss_papra_id = 'org_<img src=x onerror="alert(2)">'
+            org_id = store.create_org(papra_org_id=xss_papra_id, name="Safe Name")
+            store.add_routing_rule("safe", org_id)
+
+            page = await client.get("/mailboxes")
+            assert page.status_code == 200
+            assert xss_papra_id not in page.text
+            assert html_mod.escape(xss_papra_id, quote=True) in page.text
+    finally:
+        store.close()
+
+
+async def test_mailboxes_static_icloud_and_routing_guidance(tmp_path):
+    from papra_suite.dashboard import build_dashboard_app
+
+    config = _make_config(tmp_path)
+    store = _make_store(tmp_path)
+    try:
+        app = build_dashboard_app(config, store, fail_delay_s=0.0)
+        async with _client_for(app) as client:
+            await _login(client)
+            page = await client.get("/mailboxes")
+            assert page.status_code == 200
+            body = page.text
+
+            assert (
+                '<p class="muted"><strong>iCloud IMAP:</strong> host '
+                "<code>imap.mail.me.com</code>, port <code>993</code>, "
+                "SSL mode <code>ssl</code>;"
+            ) in body
+            assert "use your Apple ID/iCloud email as username" in body
+            assert "an Apple app-specific password, not your normal Apple ID password" in body
+            assert "Create paused, then Test, then Activate." in body
+            assert (
+                "Delivery of recipient <code>+alias</code> mail depends on provider "
+                "support and actual recipient headers;"
+            ) in body
+            assert (
+                "Subject <code>[tag]</code> / <code>#tag</code> routing remains "
+                "available independently."
+            ) in body
+            assert (
+                "untagged mail and mail matching tags for multiple different organisations "
+                "(ambiguous mail) go to the mailbox's default organisation."
+            ) in body
+    finally:
+        store.close()

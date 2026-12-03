@@ -94,6 +94,16 @@ _FLASH_MESSAGES: dict[str, tuple[str, str]] = {
     ),
     "organisation_access_failed": ("err", "Could not verify access to the Papra organisation."),
     "create_failed": ("err", "Could not create mailbox."),
+    "routing_created": ("ok", "Routing tag created."),
+    "routing_deleted": ("ok", "Routing tag removed."),
+    "invalid_routing_tag": (
+        "err",
+        "Invalid routing tag: use 1–32 letters, digits, hyphens, or underscores, "
+        "starting with a letter or digit.",
+    ),
+    "routing_tag_exists": ("err", "A routing rule for that tag already exists."),
+    "unknown_routing_rule": ("err", "Routing rule not found."),
+    "routing_failed": ("err", "Could not update routing rules."),
     **dashboard_ops.PART2_FLASH_MESSAGES,
 }
 
@@ -918,6 +928,7 @@ def _read_mailboxes_snapshot(store: Store, config: Any) -> dict[str, Any]:
         "mailboxes": store.list_mailboxes(),
         "orgs": store.list_orgs(),
         "safe_by_id": safe_by_id,
+        "routing_rules": store.list_routing_rules(),
     }
 
 
@@ -1048,6 +1059,31 @@ def _delete_mailbox_live(store: Store, mailbox_id: str, *, confirm: str) -> str:
         return "unknown_mailbox"
     store.delete_mailbox(mailbox_id)
     return "mailbox_deleted"
+
+
+def _create_routing_rule_live(store: Store, *, tag: str, org_id: str) -> str:
+    try:
+        store.add_routing_rule(tag, org_id)
+    except ValueError as exc:
+        code = str(exc)
+        if code in {
+            "invalid_routing_tag",
+            "routing_tag_exists",
+            "unknown_local_organisation",
+        }:
+            return code
+        return "routing_failed"
+    except Exception:  # noqa: BLE001 - never leak store errors or secrets
+        return "routing_failed"
+    return "routing_created"
+
+
+def _delete_routing_rule_live(store: Store, rule_id: str) -> str:
+    try:
+        deleted = store.delete_routing_rule(rule_id)
+    except Exception:  # noqa: BLE001 - never leak store errors or secrets
+        return "routing_failed"
+    return "routing_deleted" if deleted else "unknown_routing_rule"
 
 
 def _render_flow_schematic(
@@ -1436,6 +1472,7 @@ def _render_mailboxes_page(
     mailboxes = snapshot["mailboxes"]
     orgs = snapshot["orgs"]
     safe_by_id = snapshot["safe_by_id"]
+    routing_rules = snapshot.get("routing_rules") or []
     orgs_by_id = {org.id: org for org in orgs}
 
     if not mailboxes:
@@ -1549,6 +1586,13 @@ def _render_mailboxes_page(
     create_form = (
         '<div class="card">'
         "<h2>Add Mailbox (Created Paused)</h2>"
+        '<p class="muted"><strong>iCloud IMAP:</strong> host '
+        "<code>imap.mail.me.com</code>, port <code>993</code>, SSL mode <code>ssl</code>; "
+        "use your Apple ID/iCloud email as username and an Apple app-specific password, "
+        "not your normal Apple ID password. Create paused, then Test, then Activate.</p>"
+        '<p class="muted">Delivery of recipient <code>+alias</code> mail depends on provider '
+        "support and actual recipient headers; Subject <code>[tag]</code> / <code>#tag</code> "
+        "routing remains available independently.</p>"
         '<form method="post" action="/mailboxes/create">'
         f'<input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">'
         '<div class="form-row">'
@@ -1576,10 +1620,71 @@ def _render_mailboxes_page(
         "</div>"
     )
 
+    csrf_input_shared = f'<input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">'
+    if routing_rules:
+        routing_rows = []
+        for rule in routing_rules:
+            target_org = orgs_by_id.get(rule.org_id)
+            target_label = (
+                f"{target_org.name} ({target_org.papra_org_id})"
+                if target_org is not None
+                else rule.org_id
+            )
+            rule_path_id = _esc(quote(rule.id, safe=""))
+            esc_tag = _esc(rule.tag)
+            routing_rows.append(
+                "<tr>"
+                f"<td><code>{esc_tag}</code></td>"
+                f"<td><code>+{esc_tag}</code>, <code>[{esc_tag}]</code>, "
+                f"<code>#{esc_tag}</code></td>"
+                f"<td>{_esc(target_label)}</td>"
+                f'<td><form method="post" action="/routing/{rule_path_id}/delete">'
+                f'{csrf_input_shared}<button type="submit" class="danger">Remove</button>'
+                "</form></td>"
+                "</tr>"
+            )
+        routing_table = (
+            '<div class="table-wrap"><table><thead><tr>'
+            "<th>Tag</th><th>Matches</th><th>Target Organisation</th><th>Remove</th>"
+            f"</tr></thead><tbody>{''.join(routing_rows)}</tbody></table></div>"
+        )
+    else:
+        routing_table = '<p class="muted">No routing tags configured yet.</p>'
+
+    if orgs:
+        routing_org_options = "".join(
+            f'<option value="{_esc(org.id)}">'
+            f"{_esc(org.name)} ({_esc(org.papra_org_id)})</option>"
+            for org in orgs
+        )
+    else:
+        routing_org_options = '<option value="">-- Add an organisation first --</option>'
+
+    routing_section = (
+        '<div class="card">'
+        "<h2>Routing Tags</h2>"
+        '<p class="muted">Matches <code>To:</code> <code>+tag</code> '
+        "(e.g. <code>user+tag@icloud.com</code>) or Subject <code>[tag]</code> / "
+        "<code>#tag</code>; untagged mail and mail matching tags for multiple different "
+        "organisations (ambiguous mail) go to the mailbox's default organisation.</p>"
+        f"{routing_table}"
+        '<form method="post" action="/routing/create">'
+        f"{csrf_input_shared}"
+        '<div class="form-row">'
+        '<label>Tag<input type="text" name="tag" required placeholder="uni"></label>'
+        f'<label>Target Organisation<select name="org_id" required>{routing_org_options}'
+        "</select></label>"
+        "</div>"
+        '<button type="submit" class="primary">Add Routing Tag</button>'
+        "</form>"
+        "</div>"
+    )
+
     content = (
         "<h1>Mailboxes</h1>"
         f"{_render_flash(flash_code)}"
         f"{mb_table}"
+        f"{routing_section}"
         f"{create_form}"
         '<div class="card"><h2>Known Organisations</h2>'
         f"{orgs_list}</div>"
@@ -1876,6 +1981,26 @@ def build_dashboard_app(
         )
         return _redirect(f"/mailboxes?msg={code}")
 
+    async def routing_create_post(request: Request) -> PlainTextResponse | RedirectResponse:
+        _session, form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        assert form is not None
+        tag = form.get("tag", "")
+        org_id = form.get("org_id", "").strip()
+        code = await asyncio.to_thread(
+            _create_routing_rule_live, store, tag=tag, org_id=org_id
+        )
+        return _redirect(f"/mailboxes?msg={code}")
+
+    async def routing_delete_post(request: Request) -> PlainTextResponse | RedirectResponse:
+        _session, _form, err = await _require_post_session_and_csrf(request)
+        if err is not None:
+            return err
+        rule_id = request.path_params["rule_id"]
+        code = await asyncio.to_thread(_delete_routing_rule_live, store, rule_id)
+        return _redirect(f"/mailboxes?msg={code}")
+
     async def jobs_get(request: Request) -> HTMLResponse | RedirectResponse:
         session, redirect = _require_get_session(request)
         if redirect is not None:
@@ -2007,6 +2132,8 @@ def build_dashboard_app(
         Route("/mailboxes/{mailbox_id}/activate", mailbox_activate_post, methods=["POST"]),
         Route("/mailboxes/{mailbox_id}/replay", mailbox_replay_post, methods=["POST"]),
         Route("/mailboxes/{mailbox_id}/delete", mailbox_delete_post, methods=["POST"]),
+        Route("/routing/create", routing_create_post, methods=["POST"]),
+        Route("/routing/{rule_id}/delete", routing_delete_post, methods=["POST"]),
         Route("/jobs", jobs_get, methods=["GET"]),
         Route("/jobs/{job_id}/retry", job_retry_post, methods=["POST"]),
         Route("/conflicts/resolve", conflicts_resolve_post, methods=["POST"]),

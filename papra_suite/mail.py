@@ -31,6 +31,7 @@ from papra_suite.pipeline import (
     enqueue_ocr_job,
     legacy_writers_enabled,
 )
+from papra_suite.routing import resolve_target_org
 from papra_suite.store import Mailbox, Org, Store, sanitize_event_text, validate_uid_boundary
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,7 @@ class ParsedMessage:
     # so the parser sees two addresses and calls it malformed rather than
     # picking whichever identity the attacker happened to offer.
     from_header: str | None = None
+    recipient_headers: list[str] = field(default_factory=list)
 
 
 def sniff_is_pdf(data: bytes) -> bool:
@@ -143,10 +145,19 @@ def parse_message(raw: bytes) -> ParsedMessage:
     # fields are ambiguous by construction and are never joined into one string
     # for the parser to resolve at its leisure.
     from_fields = [v for k, v in message.items() if k.lower() == "from"]
+    recipient_headers: list[str] = []
+    for header_name, header_value in message.items():
+        if header_name.lower() in ("to", "delivered-to", "x-original-to"):
+            if header_value is not None:
+                recipient_headers.append(re.sub(r"\r?\n[ \t]+", " ", str(header_value)))
+    subject_headers = [v for k, v in message.items() if k.lower() == "subject"]
+    decoded_subjects = [_decode_header_value(value) for value in subject_headers]
     parsed = ParsedMessage(
         message_id=message.get("Message-ID"),
-        subject=_decode_header_value(message.get("Subject")),
+        subject="\n".join(value or "" for value in decoded_subjects)
+        if decoded_subjects else None,
         from_header=from_fields[0] if len(from_fields) == 1 else AMBIGUOUS_FROM,
+        recipient_headers=recipient_headers,
     )
     for part in message.walk():
         if part.get_content_maintype() == "multipart":
@@ -199,10 +210,20 @@ def dedup_hash(mailbox_id: str, message_id: str | None, filename: str, size: int
 
 
 def content_dedup_hash(mailbox_id: str, message_id: str | None, filename: str,
-                       size: int, file_hash: str) -> str:
-    """Versioned key: legacy metadata alone must never authorize a skip."""
+                       size: int, file_hash: str, *,
+                       routed_org_id: str | None = None) -> str:
+    """Versioned key: legacy metadata alone must never authorize a skip.
+
+    When routed to a non-default organisation (`routed_org_id` is set), scope
+    the dedup key to that target Papra org ID so multi-alias delivery and
+    replay after adding/changing routing rules do not falsely collide across
+    organisations. Default-org deliveries pass `routed_org_id=None` to keep
+    exact backwards compatibility with existing dedup rows.
+    """
     legacy_hash = dedup_hash(mailbox_id, message_id, filename, size)
     basis = f"{legacy_hash}\x00{file_hash}"
+    if routed_org_id is not None:
+        basis = f"{basis}\x00org:{routed_org_id}"
     return "v2:" + hashlib.sha256(basis.encode()).hexdigest()
 
 
@@ -564,6 +585,12 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
         result.ingestion_paused = True
         logger.warning("ingest paused for mailbox %s: %s", mailbox.id, allowlist.describe())
         return result
+    try:
+        routing_rules = store.list_routing_rules()
+        orgs_by_id = {o.id: o for o in store.list_orgs()}
+    except Exception:
+        result.error = "mailbox_preflight_read_failed"
+        return result
     token = uuid4().hex
     try:
         if not store.arm_mailbox_verification(mailbox, token):
@@ -736,6 +763,24 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
                 # Either way the answer is the same refusal, not a new path.
                 retire_refused(uid, (verdict, parsed.from_header or ""))
                 continue
+            target_org, matched_tag, ambiguous = resolve_target_org(
+                org,
+                subject=parsed.subject,
+                recipient_headers=parsed.recipient_headers,
+                rules=routing_rules,
+                orgs_by_id=orgs_by_id,
+            )
+            if ambiguous:
+                logger.warning(
+                    "message uid=%s matched multiple routing orgs; falling back to default org=%s",
+                    uid, org.papra_org_id,
+                )
+            elif matched_tag and target_org.id != org.id:
+                logger.info(
+                    "routed message uid=%s via tag=%s to org=%s",
+                    uid, matched_tag, target_org.papra_org_id,
+                )
+            routed_org_id = target_org.papra_org_id if target_org.id != org.id else None
             uploads_ok = True
             had_pdfs = False
             for attachment in parsed.pdf_attachments:
@@ -744,18 +789,24 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
                 attachment_hash = content_dedup_hash(
                     mailbox.id, parsed.message_id, attachment.filename,
                     len(attachment.content), file_hash,
+                    routed_org_id=routed_org_id,
                 )
-                # Inert compatibility writes only: never read metadata-only keys
-                # to decide whether these bytes have already been ingested.
-                legacy_hash = dedup_hash(
-                    mailbox.id, parsed.message_id, attachment.filename, len(attachment.content)
+                # Inert compatibility writes only (default org only): never read
+                # metadata-only keys to decide whether these bytes have already
+                # been ingested.
+                legacy_hash = (
+                    dedup_hash(
+                        mailbox.id, parsed.message_id, attachment.filename, len(attachment.content)
+                    )
+                    if routed_org_id is None
+                    else None
                 )
                 if store.dedup_exists(attachment_hash):
                     logger.info("attachment %s already ingested (dedup)", attachment.filename)
                     continue
                 try:
                     document = await client.create_document(
-                        org.papra_org_id, attachment.filename, attachment.content
+                        target_org.papra_org_id, attachment.filename, attachment.content
                     )
                 except PapraError as error:
                     if error.status == 409:
@@ -766,7 +817,8 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
                         # ingest job: the sweep finds documents that already
                         # exist in Papra and were never ingested here.
                         store.add_dedup(attachment_hash)
-                        store.add_dedup(legacy_hash)
+                        if legacy_hash is not None:
+                            store.add_dedup(legacy_hash)
                         logger.info(
                             "attachment %s already ingested in papra (409)",
                             attachment.filename,
@@ -777,7 +829,7 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
                     logger.error("upload failed for %s: %s", attachment.filename, error)
                     _record_event_quietly(
                         store, mailbox_id=mailbox.id, uid=uid, kind="upload_failed",
-                        uidvalidity=uidvalidity, papra_org_id=org.papra_org_id,
+                        uidvalidity=uidvalidity, papra_org_id=target_org.papra_org_id,
                         filename=attachment.filename,
                         detail=_upload_failure_detail(error),
                     )
@@ -803,18 +855,19 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
                 # finish at all.
                 if legacy_writers_enabled(store):
                     enqueue_ocr_job(
-                        store, papra_org_id=org.papra_org_id, document_id=document["id"],
+                        store, papra_org_id=target_org.papra_org_id, document_id=document["id"],
                         file_hash=file_hash, name=document["name"],
                         mime="application/pdf", ingested_via="mail",
                     )
                 else:
                     enqueue_index_job(
-                        store, papra_org_id=org.papra_org_id, document_id=document["id"],
+                        store, papra_org_id=target_org.papra_org_id, document_id=document["id"],
                         file_hash=file_hash, name=document["name"],
                         mime="application/pdf", ingested_via="mail",
                     )
                 store.add_dedup(attachment_hash)
-                store.add_dedup(legacy_hash)
+                if legacy_hash is not None:
+                    store.add_dedup(legacy_hash)
                 result.documents_uploaded += 1
             for name in parsed.skipped_attachments:
                 result.attachments_skipped += 1
@@ -827,7 +880,7 @@ async def _poll_mailbox_once(store: Store, client: PapraClient, mailbox: Mailbox
                 _record_event_quietly(
                     store, mailbox_id=mailbox.id, uid=uid,
                     kind="attachment_unsupported", uidvalidity=uidvalidity,
-                    papra_org_id=org.papra_org_id, filename=name,
+                    papra_org_id=target_org.papra_org_id, filename=name,
                     sender=parsed.from_header,
                 )
             if uploads_ok:

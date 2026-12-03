@@ -435,7 +435,7 @@ def test_migration_005_adds_the_refused_write_history(tmp_path):
     store = Store(db_path)
     store.migrate()
     try:
-        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 11
         columns = {row["name"]: row for row in
                    store._conn.execute("PRAGMA table_info(index_ledger)")}
         assert columns["delivery_failures"]["notnull"] == 1
@@ -507,7 +507,7 @@ def test_failed_migration_005_leaves_nothing_behind_and_can_be_retried(tmp_path,
     store = Store(db_path)
     try:
         store.migrate()
-        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 11
     finally:
         store.close()
 
@@ -529,7 +529,7 @@ def test_migration_006_preserves_mailbox_history_without_inventing_success(tmp_p
     assert "last_poll_succeeded" not in before
     store.migrate()
     after = dict(store._conn.execute("SELECT * FROM mailboxes").fetchone())
-    assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 11
     assert after.pop("operator_paused") == 0
     for field in ("activated_at", "activation_uidvalidity", "activation_uid_next",
                       "epoch_block_reason", "epoch_block_observed", "epoch_blocked_at",
@@ -565,7 +565,7 @@ def test_migration_010_adds_content_conflicts_and_protection(tmp_path):
     store = Store(db_path)
     store.migrate()
     try:
-        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 11
         columns = {row["name"]: row for row in
                    store._conn.execute("PRAGMA table_info(index_ledger)")}
         assert columns["content_protected"]["notnull"] == 1
@@ -619,6 +619,82 @@ def test_failed_migration_010_leaves_nothing_behind_and_can_be_retried(tmp_path,
     store = Store(db_path)
     try:
         store.migrate()
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 11
+    finally:
+        store.close()
+
+
+def test_migration_011_adds_routing_rules_and_preserves_v10_rows(tmp_path):
+    """011 adds routing_rules without disturbing existing v10 ledger or org data."""
+    db_path = tmp_path / "v10.sqlite"
+    build_store_at_version(db_path, 10)
+    seed_ledger_row_at_004(db_path, delivered_sha="be" * 32)
+
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        tables = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert "routing_rules" not in tables
+
+    store = Store(db_path)
+    try:
+        store.migrate()
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 11
+        tables = {
+            row[0]
+            for row in store._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert "routing_rules" in tables
+
+        # Existing v10 row survives intact
+        ref = store.ledger_get("org_1", "doc_survivor")
+        assert ref is not None
+        assert ref.kreuzakt_id == 7 and ref.delivered_sha == "be" * 32
+        assert ref.papra_original_name == "doc_survivor.pdf"
+
+        # New table is immediately usable
+        org_id = store.create_org(papra_org_id="org_1", name="Org 1")
+        rule = store.add_routing_rule("uni", org_id)
+        assert rule.tag == "uni" and rule.org_id == org_id
+    finally:
+        store.close()
+
+
+def test_failed_migration_011_leaves_nothing_behind_and_can_be_retried(tmp_path, monkeypatch):
+    """011 omits IF NOT EXISTS so a failed migration must roll back cleanly for retry."""
+    db_path = tmp_path / "v10_retry.sqlite"
+    build_store_at_version(db_path, 10)
+    real = store_module._migration_011_routing_rules
+
+    def exploding(conn):
+        real(conn)
+        raise RuntimeError("simulated: failure after 011 table")
+
+    monkeypatch.setattr(
+        store_module, "MIGRATIONS", [*store_module.MIGRATIONS[:10], exploding]
+    )
+    store = Store(db_path)
+    try:
+        with pytest.raises(RuntimeError, match="simulated"):
+            store.migrate()
         assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        tables = {
+            row[0]
+            for row in store._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert "routing_rules" not in tables
+    finally:
+        store.close()
+
+    # Also verify migration 011 itself does not use IF NOT EXISTS: running it twice on
+    # a live connection raises OperationalError ("table routing_rules already exists").
+    monkeypatch.undo()
+    store = Store(db_path)
+    try:
+        store.migrate()
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 11
+        with pytest.raises(sqlite3.OperationalError, match="already exists"):
+            store_module._migration_011_routing_rules(store._conn)
     finally:
         store.close()
