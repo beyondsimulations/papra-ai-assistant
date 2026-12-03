@@ -316,10 +316,10 @@ def render_jobs_content(
                 "</tr>"
             )
         failed_section = (
-            "<table><thead><tr>"
+            '<div class="table-wrap"><table><thead><tr>'
             "<th>ID</th><th>Kind</th><th>Organisation</th><th>Document</th>"
             "<th>Attempts</th><th>Updated</th><th>Error</th><th>Action</th>"
-            f"</tr></thead><tbody>{''.join(job_rows)}</tbody></table>"
+            f"</tr></thead><tbody>{''.join(job_rows)}</tbody></table></div>"
         )
 
     cas_note = (
@@ -378,10 +378,10 @@ def render_jobs_content(
                 "</tr>"
             )
         conflicts_section = (
-            "<table><thead><tr>"
+            '<div class="table-wrap"><table><thead><tr>'
             "<th>Organisation</th><th>Document</th><th>Original Name</th>"
             "<th>Detected</th><th>SHA Prefixes</th><th>Resolve</th>"
-            f"</tr></thead><tbody>{''.join(conflict_rows)}</tbody></table>"
+            f"</tr></thead><tbody>{''.join(conflict_rows)}</tbody></table></div>"
         )
 
     return (
@@ -499,6 +499,7 @@ def render_mcp_content(
             if info.revoked_at is None:
                 status_html = '<span class="badge badge-ok">active</span>'
                 action_html = (
+                    '<details class="action-drawer"><summary>Revoke</summary>'
                     '<form method="post" action="/mcp/tokens/revoke">'
                     f"{csrf_input}"
                     f'<input type="hidden" name="label" value="{_esc(info.label)}">'
@@ -506,7 +507,7 @@ def render_mcp_content(
                     '<input type="checkbox" name="confirm_revoke" value="yes">'
                     "Confirm</label>"
                     '<button type="submit" class="danger">Revoke</button>'
-                    "</form>"
+                    "</form></details>"
                 )
             else:
                 status_html = (
@@ -526,10 +527,10 @@ def render_mcp_content(
                 "</tr>"
             )
         tokens_section = (
-            "<table><thead><tr>"
+            '<div class="table-wrap"><table><thead><tr>'
             "<th>Label</th><th>Scope</th><th>Created</th>"
             "<th>Last Used</th><th>Status / Revoked</th><th>Action</th>"
-            f"</tr></thead><tbody>{''.join(token_rows)}</tbody></table>"
+            f"</tr></thead><tbody>{''.join(token_rows)}</tbody></table></div>"
         )
 
     if orgs:

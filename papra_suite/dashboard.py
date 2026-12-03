@@ -18,7 +18,7 @@ from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, R
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from papra_suite import dashboard_ops, mailbox_health, mailbox_ops
+from papra_suite import dashboard_ops, indexing, mailbox_health, mailbox_ops, mcp_server
 from papra_suite.dashboard_auth import (
     SECURITY_HEADERS,
     SESSION_COOKIE_NAME,
@@ -33,6 +33,7 @@ from papra_suite.dashboard_auth import (
 from papra_suite.dashboard_ops import _esc
 from papra_suite.mail import MailboxSession
 from papra_suite.store import (
+    TRUTHY_SETTING_VALUES,
     VALID_SSL_MODES,
     Store,
     mailbox_activation_eligible,
@@ -46,6 +47,13 @@ _MAX_IMAP_UID = 0xFFFFFFFF
 _PROBE_TIMEOUT_S = 3.0
 _JOB_KINDS = ("index", "ocr", "title")
 _JOB_STATUSES = ("pending", "running", "done", "failed")
+_IMAP_ERROR_STATES = frozenset({
+    "failing",
+    "disabled_after_failures",
+    "epoch_blocked",
+    "epoch_verification_pending_or_interrupted",
+})
+_IMAP_PAUSED_STATES = frozenset({"paused"})
 
 _FLASH_MESSAGES: dict[str, tuple[str, str]] = {
     "mailbox_created": (
@@ -100,51 +108,518 @@ _ONBOARDING_ERROR_CODES = frozenset({
 })
 
 _BASE_CSS = """
-body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1f2937;
-       background: #f8fafc; line-height: 1.45; }
-nav { background: #0f172a; color: #f8fafc; padding: 0.75rem 1.25rem; display: flex;
-      gap: 1rem; align-items: center; flex-wrap: wrap; }
-nav a { color: #e2e8f0; text-decoration: none; font-weight: 500; }
-nav a:hover, nav a.active { color: #ffffff; text-decoration: underline; }
-nav .spacer { flex: 1; }
-nav form { margin: 0; }
-nav button { background: #334155; color: #fff; border: 1px solid #475569; padding: 0.3rem 0.7rem;
-             border-radius: 4px; cursor: pointer; }
-main { max-width: 1120px; margin: 1.5rem auto; padding: 0 1rem 2rem; }
-h1 { margin: 0 0 1rem; font-size: 1.4rem; }
-h2 { margin: 1.5rem 0 0.6rem; font-size: 1.1rem; }
-.card { background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 1rem;
-        margin-bottom: 1rem; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem; }
-table { width: 100%; border-collapse: collapse; background: #fff; font-size: 0.9rem; }
-th, td { text-align: left; padding: 0.5rem 0.6rem; border-bottom: 1px solid #e2e8f0;
-         vertical-align: top; }
-th { background: #f1f5f9; font-weight: 600; }
-.badge { display: inline-block; padding: 0.12rem 0.45rem; border-radius: 4px; font-size: 0.8rem;
-         font-weight: 600; background: #e2e8f0; color: #1e293b; }
-.badge-ok { background: #dcfce7; color: #166534; }
-.badge-warn { background: #fef3c7; color: #92400e; }
-.badge-err { background: #fee2e2; color: #991b1b; }
-.flash { padding: 0.65rem 0.9rem; border-radius: 5px; margin-bottom: 1rem; border: 1px solid; }
-.flash-ok { background: #dcfce7; border-color: #86efac; color: #166534; }
-.flash-err { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
-.actions { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
-.actions form { display: inline-flex; gap: 0.25rem; align-items: center; margin: 0; }
-input[type="text"], input[type="password"], input[type="number"], select {
-    padding: 0.35rem 0.5rem; border: 1px solid #cbd5e1; border-radius: 4px; font-size: 0.9rem;
+:root {
+  color-scheme: light dark;
+  --paper: #fffbfa;
+  --plate: #ffffff;
+  --surface: #f5f4f2;
+  --surface-2: #eae8e5;
+  --ink: #070707;
+  --ink-2: #2e2e2e;
+  --muted: #595959;
+  --line: #e0dfdc;
+  --line-strong: #757472;
+  --font-serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
-button { padding: 0.35rem 0.65rem; border: 1px solid #cbd5e1; border-radius: 4px;
-         background: #f8fafc; cursor: pointer; font-size: 0.85rem; }
-button.primary { background: #0f172a; color: #fff; border-color: #0f172a; }
-button.danger { background: #fee2e2; color: #991b1b; border-color: #fca5a5; }
-.form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 0.75rem; margin-bottom: 0.75rem; }
-label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; font-weight: 500; }
-label.inline { flex-direction: row; align-items: center; gap: 0.3rem; font-weight: 400; }
-.login-box { max-width: 380px; margin: 4rem auto; }
-.muted { color: #64748b; font-size: 0.85rem; }
-pre { overflow-x: auto; background: #0f172a; color: #f8fafc; padding: 0.6rem; border-radius: 4px;
-      margin: 0.5rem 0 0; }
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #0b0b0b;
+    --plate: #111111;
+    --surface: #161616;
+    --surface-2: #202020;
+    --ink: #fafafa;
+    --ink-2: #d4d4d4;
+    --muted: #9a9a9a;
+    --line: #262626;
+    --line-strong: #767676;
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  font-family: var(--font-sans);
+  margin: 0;
+  color: var(--ink);
+  background: var(--paper);
+  font-size: 0.94rem;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+header.masthead {
+  background: var(--paper);
+  border-bottom: 2px solid var(--ink);
+}
+.masthead-inner { max-width: 1180px; margin: 0 auto; padding: 1.15rem 1.5rem 0; }
+.masthead-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding-bottom: 0.8rem;
+  border-bottom: 1px solid var(--line);
+}
+.masthead-brand { display: flex; align-items: baseline; gap: 0.85rem; flex-wrap: wrap; }
+.brand-title {
+  font-family: var(--font-serif);
+  font-size: 1.45rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+.brand-tag {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+}
+nav {
+  display: flex;
+  row-gap: 0.45rem;
+  column-gap: 1.25rem;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 0.25rem 0 0.45rem;
+}
+nav a {
+  display: inline-block;
+  padding: 0.45rem 0 0.3rem;
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 0.88rem;
+  font-weight: 500;
+  border-bottom: 2px solid transparent;
+}
+nav a:hover { color: var(--ink); border-bottom-color: var(--line-strong); }
+nav a.active { color: var(--ink); font-weight: 600; border-bottom-color: var(--ink); }
+nav .spacer { flex: 1; }
+nav form { margin: 0; padding: 0.15rem 0; }
+nav button {
+  background: transparent;
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  padding: 0.28rem 0.75rem;
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+nav button:hover { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+main { max-width: 1180px; margin: 2.2rem auto 3.5rem; padding: 0 1.5rem; }
+h1 {
+  font-family: var(--font-serif);
+  font-size: 2rem;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.18;
+  margin: 0 0 1.5rem;
+  padding-bottom: 0.65rem;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+}
+h2 {
+  font-family: var(--font-serif);
+  font-size: 1.25rem;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  margin: 2rem 0 0.85rem;
+  color: var(--ink);
+}
+.card > h2:first-child { margin-top: 0; }
+.kicker {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+  margin: 0 0 0.45rem;
+}
+code {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  background: var(--surface);
+  color: var(--ink);
+  padding: 0.08rem 0.32rem;
+  border-radius: 2px;
+  border: 1px solid var(--line);
+}
+pre {
+  overflow-x: auto;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  padding: 0.85rem 1rem;
+  border-radius: 2px;
+  margin: 0.65rem 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+}
+pre code { background: transparent; border: none; padding: 0; font-size: inherit; }
+.card {
+  background: var(--plate);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  padding: 1.15rem 1.25rem;
+  margin-bottom: 1.1rem;
+  box-shadow: none;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  gap: 0.85rem;
+  margin-bottom: 1.1rem;
+}
+.grid .card {
+  margin-bottom: 0;
+  padding: 1rem 1.1rem;
+  font-family: var(--font-serif);
+  font-size: 1.55rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+  color: var(--ink);
+}
+.grid .card > strong {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: var(--muted);
+  margin-bottom: 0.4rem;
+  line-height: 1.3;
+}
+.grid .card > span:not(.badge) { font-size: 1.15rem; }
+.grid .card code { font-size: 0.82rem; word-break: break-all; }
+.grid .card .muted { font-family: var(--font-sans); font-size: 0.8rem; margin-top: 0.35rem; }
+.schematic-plate {
+  margin: 0 0 2rem;
+  padding: 1.1rem 1.25rem 0.9rem;
+  background: var(--plate);
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  max-width: 100%;
+  overflow: hidden;
+}
+.schematic-scroll { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.schematic-plate svg { display: block; width: 100%; min-width: 560px; height: auto; }
+.fig-caption {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+  letter-spacing: 0.03em;
+}
+.fig-caption strong { color: var(--ink); font-weight: 600; }
+.editorial-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 260px;
+  gap: 2rem;
+  align-items: start;
+}
+.editorial-main { min-width: 0; }
+.marginalia {
+  border-left: 1px solid var(--line);
+  padding-left: 1.5rem;
+  font-variant-numeric: tabular-nums;
+}
+.marginalia-title {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--ink);
+  margin: 0 0 0.85rem;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid var(--ink);
+}
+.safeguards { margin: 0; padding: 0; }
+.safeguard-row {
+  padding: 0.55rem 0;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+.safeguard-row:last-child { border-bottom: none; }
+.safeguard-row dt {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+  margin: 0;
+}
+.safeguard-row dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  color: var(--ink);
+  font-weight: 500;
+}
+.marginalia-note {
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.45;
+  margin: 0.9rem 0 0;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--line);
+}
+@media (max-width: 860px) {
+  .editorial-body { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
+  .marginalia {
+    border-left: none;
+    border-top: 1px solid var(--line);
+    padding-left: 0;
+    padding-top: 1.25rem;
+  }
+}
+@media (max-width: 520px) {
+  .masthead-inner { padding: 0.9rem 1rem 0; }
+  main { padding: 0 1rem; margin-top: 1.5rem; }
+  .grid { grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr)); }
+}
+.corpus-progress {
+  background: var(--plate);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  padding: 0.85rem 1.1rem;
+  margin-bottom: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+.progress-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--ink-2);
+  margin-bottom: 0.5rem;
+  letter-spacing: 0.03em;
+}
+.progress-meta strong {
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+.progress-track {
+  height: 6px;
+  width: 100%;
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  border-radius: 0;
+  overflow: hidden;
+}
+.progress-fill { height: 100%; background: var(--ink); }
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--plate);
+  margin-bottom: 1.1rem;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--plate);
+  font-size: 0.86rem;
+  font-variant-numeric: tabular-nums;
+}
+th, td {
+  text-align: left;
+  padding: 0.62rem 0.75rem;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: var(--surface); }
+th {
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line-strong);
+  white-space: nowrap;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.14rem 0.48rem;
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  background: var(--surface);
+  color: var(--ink-2);
+  border: 1px solid var(--line-strong);
+  line-height: 1.3;
+  vertical-align: middle;
+}
+.badge-ok { background: var(--plate); color: var(--ink); border: 1px solid var(--ink); }
+.badge-ok::before { content: "●"; font-size: 0.65em; line-height: 1; }
+.badge-warn { background: var(--surface); color: var(--ink-2); border: 1px dashed var(--ink-2); }
+.badge-warn::before { content: "○"; font-size: 0.75em; line-height: 1; }
+.badge-err {
+  background: var(--ink);
+  color: var(--paper);
+  border: 1px solid var(--ink);
+  font-weight: 600;
+}
+.flash {
+  padding: 0.8rem 1rem;
+  border-radius: 2px;
+  margin-bottom: 1.25rem;
+  font-size: 0.9rem;
+}
+.flash-ok {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--ink);
+  color: var(--ink);
+}
+.flash-err {
+  background: var(--plate);
+  border: 2px solid var(--ink);
+  color: var(--ink);
+  font-weight: 600;
+}
+.actions { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: flex-start; }
+.actions form {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  align-items: center;
+  margin: 0;
+}
+input[type="text"], input[type="password"], input[type="number"], select {
+  padding: 0.44rem 0.6rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: var(--plate);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 0.88rem;
+}
+input[type="checkbox"] { accent-color: var(--ink); }
+.uid-input { width: 5.5rem; font-family: var(--font-mono); }
+button {
+  padding: 0.38rem 0.72rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: var(--plate);
+  color: var(--ink);
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+button:hover { background: var(--surface-2); border-color: var(--ink); }
+button.primary {
+  background: var(--ink);
+  color: var(--paper);
+  border-color: var(--ink);
+  font-weight: 600;
+}
+button.primary:hover { background: var(--ink-2); border-color: var(--ink-2); }
+button.danger {
+  background: var(--plate);
+  color: var(--ink);
+  border: 1px dashed var(--ink);
+  font-weight: 600;
+}
+button.danger:hover { background: var(--ink); color: var(--paper); border-style: solid; }
+.action-drawer { display: inline-block; }
+.action-drawer summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 0.34rem 0.62rem;
+  border: 1px dashed var(--line-strong);
+  border-radius: 2px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  user-select: none;
+}
+.action-drawer summary::-webkit-details-marker { display: none; }
+.action-drawer summary::after { content: " +"; color: var(--muted); }
+.action-drawer[open] summary {
+  border-color: var(--ink);
+  color: var(--ink);
+  margin-bottom: 0.4rem;
+}
+.action-drawer[open] summary::after { content: " −"; }
+.action-drawer form {
+  padding: 0.45rem 0.55rem;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+}
+.form-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 0.85rem;
+  margin-bottom: 0.9rem;
+}
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+label.inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.35rem;
+  font-weight: 400;
+  font-size: 0.82rem;
+}
+ul { margin: 0.5rem 0 0; padding-left: 1.25rem; }
+li { margin-bottom: 0.35rem; }
+.login-box {
+  max-width: 400px;
+  margin: 5rem auto 0;
+  padding: 2rem 2rem 1.85rem;
+  border: 1px solid var(--line-strong);
+  border-top: 2px solid var(--ink);
+  background: var(--plate);
+}
+.login-box h1 { font-size: 1.65rem; margin: 0 0 1.25rem; padding-bottom: 0.75rem; }
+.login-box input[type="password"] { width: 100%; padding: 0.55rem 0.65rem; }
+.login-box p { margin: 1.15rem 0 0; }
+.login-box button.primary { width: 100%; padding: 0.6rem 1rem; font-size: 0.9rem; }
+.muted { color: var(--muted); font-size: 0.86rem; }
 """
 
 
@@ -225,7 +700,7 @@ def _render_layout(
     csrf_token: str | None = None,
     active: str = "",
 ) -> str:
-    nav_html = ""
+    header_html = ""
     if csrf_token is not None:
         links = [
             ("/", "Status", "status"),
@@ -237,7 +712,14 @@ def _render_layout(
             f'<a href="{href}" class="{"active" if key == active else ""}">{_esc(label)}</a>'
             for href, label, key in links
         )
-        nav_html = (
+        header_html = (
+            '<header class="masthead"><div class="masthead-inner">'
+            '<div class="masthead-top">'
+            '<div class="masthead-brand">'
+            '<span class="brand-title">Papra Suite</span>'
+            '<span class="brand-tag">Archive &amp; Index Companion</span>'
+            "</div>"
+            "</div>"
             "<nav>"
             f"{nav_items}"
             '<span class="spacer"></span>'
@@ -246,6 +728,7 @@ def _render_layout(
             '<button type="submit">Log out</button>'
             "</form>"
             "</nav>"
+            "</div></header>"
         )
     return (
         "<!doctype html>"
@@ -253,7 +736,7 @@ def _render_layout(
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{_esc(title)} — Papra Suite</title>"
         f"<style>{_BASE_CSS}</style>"
-        f"</head><body>{nav_html}<main>{content}</main></body></html>"
+        f"</head><body>{header_html}<main>{content}</main></body></html>"
     )
 
 
@@ -308,6 +791,73 @@ async def _probe_kreuzakt(kreuzakt: Any, *, timeout_s: float = _PROBE_TIMEOUT_S)
     return "unreachable"
 
 
+def _read_setting_flag(store: Store, key: str) -> bool | None:
+    try:
+        raw = store.get_setting(key)
+    except Exception:  # noqa: BLE001
+        return None
+    if raw is None:
+        return False
+    return raw.strip().lower() in TRUTHY_SETTING_VALUES
+
+
+def _format_safeguards(
+    config: Any,
+    *,
+    content_delivery: bool | None,
+    metadata_delivery: bool | None,
+    shrink_policy: str | None,
+    shrink_ratio: float | None,
+    mcp_state: str,
+) -> dict[str, str]:
+    def _flag_label(val: bool | None) -> str:
+        if val is None:
+            return "unavailable"
+        return "on" if val else "off"
+
+    raw_sweep = getattr(config, "sweep_interval_s", None)
+    if isinstance(raw_sweep, int) and not isinstance(raw_sweep, bool) and raw_sweep >= 0:
+        sweep_label = f"{raw_sweep} s" if raw_sweep > 0 else "off (0 s)"
+    else:
+        sweep_label = "unavailable"
+
+    if (
+        isinstance(shrink_policy, str)
+        and shrink_policy
+        and isinstance(shrink_ratio, int | float)
+        and not isinstance(shrink_ratio, bool)
+    ):
+        shrink_label = f"{shrink_policy} ({shrink_ratio:g})"
+    else:
+        shrink_label = "unavailable"
+
+    raw_max = getattr(config, "max_document_bytes", None)
+    if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0:
+        mib = 1024 * 1024
+        kib = 1024
+        if raw_max >= mib:
+            max_pdf_label = (
+                f"{raw_max // mib} MiB" if raw_max % mib == 0 else f"{raw_max / mib:.1f} MiB"
+            )
+        elif raw_max >= kib:
+            max_pdf_label = (
+                f"{raw_max // kib} KiB" if raw_max % kib == 0 else f"{raw_max / kib:.1f} KiB"
+            )
+        else:
+            max_pdf_label = f"{raw_max} B"
+    else:
+        max_pdf_label = "unavailable"
+
+    return {
+        "content_delivery": _flag_label(content_delivery),
+        "metadata_delivery": _flag_label(metadata_delivery),
+        "sweep_interval": sweep_label,
+        "shrink_policy": shrink_label,
+        "max_pdf_size": max_pdf_label,
+        "mcp_state": mcp_state,
+    }
+
+
 def _read_status_snapshot(store: Store, config: Any) -> dict[str, Any]:
     mb_status = mailbox_health.mailbox_status(store, config)
     try:
@@ -328,12 +878,36 @@ def _read_status_snapshot(store: Store, config: Any) -> dict[str, Any]:
         conflicts_count = store.ledger_count_content_conflicts()
     except Exception:  # noqa: BLE001
         conflicts_count = None
+    content_delivery = _read_setting_flag(store, "index_content_delivery")
+    metadata_delivery = _read_setting_flag(store, "index_metadata_delivery")
+    try:
+        shrink_policy_val: str | None = indexing.shrink_policy(store)
+        shrink_ratio_val: float | None = indexing.shrink_ratio(store)
+    except Exception:  # noqa: BLE001
+        shrink_policy_val = None
+        shrink_ratio_val = None
+    try:
+        mcp_state_val = str(mcp_server.mcp_state(store, config).get("state", "disabled"))
+    except Exception:  # noqa: BLE001
+        mcp_state_val = "unavailable"
+    safeguards = _format_safeguards(
+        config,
+        content_delivery=content_delivery,
+        metadata_delivery=metadata_delivery,
+        shrink_policy=shrink_policy_val,
+        shrink_ratio=shrink_ratio_val,
+        mcp_state=mcp_state_val,
+    )
     return {
         "mb_status": mb_status,
         "orgs_by_id": orgs_by_id,
         "job_counts": job_counts,
         "ledger_summary": ledger_summary,
         "conflicts_count": conflicts_count,
+        "content_delivery": bool(content_delivery),
+        "metadata_delivery": bool(metadata_delivery),
+        "mcp_state": mcp_state_val,
+        "safeguards": safeguards,
     }
 
 
@@ -476,6 +1050,254 @@ def _delete_mailbox_live(store: Store, mailbox_id: str, *, confirm: str) -> str:
     return "mailbox_deleted"
 
 
+def _render_flow_schematic(
+    *,
+    papra_state: str,
+    kreuzakt_state: str,
+    mb_status: dict[str, Any],
+    ledger: dict[str, Any] | None,
+    allowed_senders_count: int,
+    allowlist_paused: bool,
+    content_delivery: bool,
+    metadata_delivery: bool,
+    mcp_state: str,
+) -> str:
+    if mb_status.get("configuration") == "unavailable":
+        imap_line1 = "unavailable"
+        imap_line2 = "store error"
+        imap_active = False
+        imap_node_status = "err"
+    else:
+        mb_rows = mb_status.get("mailboxes") or []
+        error_mb = sum(1 for row in mb_rows if row.get("state") in _IMAP_ERROR_STATES)
+        paused_mb = sum(1 for row in mb_rows if row.get("state") in _IMAP_PAUSED_STATES)
+        active_mb = sum(
+            1
+            for row in mb_rows
+            if row.get("state") not in _IMAP_ERROR_STATES
+            and row.get("state") not in _IMAP_PAUSED_STATES
+        )
+        if error_mb > 0 and paused_mb > 0:
+            imap_line1 = f"{active_mb} ok · {paused_mb} paused · {error_mb} err"
+        elif error_mb > 0:
+            imap_line1 = f"{active_mb} active · {error_mb} err"
+        else:
+            imap_line1 = f"{active_mb} active · {paused_mb} paused"
+        imap_line2 = (
+            f"{allowed_senders_count} senders (paused)"
+            if allowlist_paused
+            else f"{allowed_senders_count} senders"
+        )
+        imap_active = active_mb > 0 and not allowlist_paused
+        if error_mb > 0:
+            imap_node_status = "err"
+        elif imap_active:
+            imap_node_status = "ok"
+        else:
+            imap_node_status = "warn"
+
+    papra_line2 = f"{ledger['references']} refs" if ledger is not None else "refs unavailable"
+    kz_line2 = (
+        f"{ledger['indexed_current']} indexed" if ledger is not None else "index unavailable"
+    )
+    if mcp_state == "enabled":
+        mcp_line2 = "listener ready"
+        mcp_node_status = "ok"
+    elif mcp_state == "refused":
+        mcp_line2 = "bind refused"
+        mcp_node_status = "err"
+    elif mcp_state == "unavailable":
+        mcp_line2 = "store error"
+        mcp_node_status = "err"
+    else:
+        mcp_line2 = "standby"
+        mcp_node_status = "warn"
+
+    def _node_box(
+        x: int,
+        index: str,
+        title: str,
+        line1: str,
+        line2: str,
+        *,
+        status: str,
+    ) -> str:
+        if status == "ok":
+            stroke = "var(--ink)"
+            stroke_w = "1.25"
+            dash = ""
+            fill = "var(--plate)"
+            marker = f'<circle cx="{x + 134}" cy="56" r="3" fill="var(--ink)"/>'
+        elif status == "err":
+            stroke = "var(--ink)"
+            stroke_w = "2"
+            dash = ""
+            fill = "var(--plate)"
+            marker = (
+                f'<rect x="{x + 130}" y="52" width="8" height="8" '
+                'fill="var(--ink)" rx="1"/>'
+            )
+        else:
+            stroke = "var(--line-strong)"
+            stroke_w = "1.25"
+            dash = ' stroke-dasharray="4 3"'
+            fill = "var(--surface)"
+            marker = (
+                f'<circle cx="{x + 134}" cy="56" r="3" '
+                'fill="none" stroke="var(--muted)" stroke-width="1.25"/>'
+            )
+        return (
+            f'<rect x="{x}" y="42" width="148" height="86" rx="2" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{stroke_w}"{dash}/>'
+            f"{marker}"
+            f'<text x="{x + 12}" y="58" font-family="var(--font-mono)" '
+            f'font-size="9" fill="var(--muted)">{_esc(index)}</text>'
+            f'<text x="{x + 12}" y="78" font-family="var(--font-serif)" '
+            f'font-size="13.5" font-weight="600" fill="var(--ink)">{_esc(title)}</text>'
+            f'<text x="{x + 12}" y="99" font-family="var(--font-mono)" '
+            f'font-size="10" fill="var(--ink-2)">{_esc(line1)}</text>'
+            f'<text x="{x + 12}" y="116" font-family="var(--font-mono)" '
+            f'font-size="9.5" fill="var(--muted)">{_esc(line2)}</text>'
+        )
+
+    def _connector(
+        x1: int,
+        x2: int,
+        y: int,
+        label: str,
+        *,
+        active: bool,
+        reverse: bool = False,
+        label_y: int | None = None,
+    ) -> str:
+        stroke = "var(--ink)" if active else "var(--muted)"
+        dash = "" if active else ' stroke-dasharray="4 3"'
+        mid_x = (x1 + x2) // 2
+        ly = y - 8 if label_y is None else label_y
+        if reverse:
+            arrow = (
+                f'<polyline points="{x1 + 6},{y - 3.5} {x1},{y} {x1 + 6},{y + 3.5}" '
+                f'fill="none" stroke="{stroke}" stroke-width="1.25"/>'
+            )
+        else:
+            arrow = (
+                f'<polyline points="{x2 - 6},{y - 3.5} {x2},{y} {x2 - 6},{y + 3.5}" '
+                f'fill="none" stroke="{stroke}" stroke-width="1.25"/>'
+            )
+        return (
+            f'<line x1="{x1}" y1="{y}" x2="{x2}" y2="{y}" '
+            f'stroke="{stroke}" stroke-width="1.25"{dash}/>'
+            f"{arrow}"
+            f'<text x="{mid_x}" y="{ly}" text-anchor="middle" '
+            f'font-family="var(--font-mono)" font-size="8.5" fill="var(--muted)">'
+            f"{_esc(label)}</text>"
+        )
+
+    papra_node_status = (
+        "ok" if papra_state == "ok" else ("err" if papra_state == "unreachable" else "warn")
+    )
+    kz_node_status = (
+        "ok"
+        if kreuzakt_state == "ok"
+        else ("err" if kreuzakt_state == "unreachable" else "warn")
+    )
+
+    c1_active = imap_active and papra_state == "ok"
+    c2_index_active = papra_state == "ok" and kreuzakt_state == "ok"
+    c2_deliver_active = c2_index_active and (content_delivery or metadata_delivery)
+    c3_active = kreuzakt_state == "ok" and mcp_state == "enabled"
+
+    crosshairs = (
+        '<g stroke="var(--line-strong)" stroke-width="1">'
+        '<line x1="6" y1="12" x2="18" y2="12"/><line x1="12" y1="6" x2="12" y2="18"/>'
+        '<line x1="742" y1="12" x2="754" y2="12"/><line x1="748" y1="6" x2="748" y2="18"/>'
+        '<line x1="6" y1="158" x2="18" y2="158"/><line x1="12" y1="152" x2="12" y2="164"/>'
+        '<line x1="742" y1="158" x2="754" y2="158"/><line x1="748" y1="152" x2="748" y2="164"/>'
+        "</g>"
+    )
+
+    papra_node = _node_box(
+        212, "02", "Papra Record", papra_state, papra_line2, status=papra_node_status
+    )
+    deliver_conn = _connector(
+        360, 402, 98, "deliver", active=c2_deliver_active, reverse=True, label_y=114
+    )
+    svg = (
+        '<svg viewBox="0 0 760 170" width="100%" role="img" '
+        'aria-label="Figure 1: Document Flow Schematic" xmlns="http://www.w3.org/2000/svg">'
+        f"{crosshairs}"
+        f'{_node_box(22, "01", "IMAP Mail", imap_line1, imap_line2, status=imap_node_status)}'
+        f'{_connector(170, 212, 85, "ingest", active=c1_active)}'
+        f"{papra_node}"
+        f'{_connector(360, 402, 74, "index", active=c2_index_active, label_y=65)}'
+        f"{deliver_conn}"
+        f'{_node_box(402, "03", "Kreuzakt OCR", kreuzakt_state, kz_line2, status=kz_node_status)}'
+        f'{_connector(550, 592, 85, "query", active=c3_active)}'
+        f'{_node_box(592, "04", "MCP Search", mcp_state, mcp_line2, status=mcp_node_status)}'
+        "</svg>"
+    )
+    return (
+        '<figure class="schematic-plate">'
+        f'<div class="schematic-scroll">{svg}</div>'
+        '<figcaption class="fig-caption">'
+        "<span><strong>Fig. 1</strong> — Document Flow Schematic</span>"
+        "<span>Solid: active path · Dashed: standby or delivery off</span>"
+        "</figcaption>"
+        "</figure>"
+    )
+
+
+def _render_corpus_progress(ledger: dict[str, Any] | None) -> str:
+    if ledger is None:
+        return ""
+    refs = int(ledger.get("references") or 0)
+    if refs <= 0:
+        return ""
+    indexed = int(ledger.get("indexed_current") or 0)
+    pct = max(0, min(100, round((indexed / refs) * 100)))
+    return (
+        '<div class="corpus-progress">'
+        '<div class="progress-meta">'
+        "<strong>Corpus Indexed</strong>"
+        f"<span>{_esc(indexed)} / {_esc(refs)} ({_esc(pct)}%)</span>"
+        "</div>"
+        '<div class="progress-track" role="progressbar" '
+        f'aria-label="Corpus indexing progress" aria-valuenow="{_esc(pct)}" '
+        'aria-valuemin="0" aria-valuemax="100">'
+        f'<div class="progress-fill" style="width: {_esc(pct)}%"></div>'
+        "</div>"
+        "</div>"
+    )
+
+
+def _render_safeguards_marginalia(safeguards: dict[str, str]) -> str:
+    rows = [
+        ("Content Delivery", safeguards.get("content_delivery", "unavailable")),
+        ("Metadata Delivery", safeguards.get("metadata_delivery", "unavailable")),
+        ("Sweep Interval", safeguards.get("sweep_interval", "unavailable")),
+        ("Shrink Policy", safeguards.get("shrink_policy", "unavailable")),
+        ("Max PDF Size", safeguards.get("max_pdf_size", "unavailable")),
+        ("MCP Listener", safeguards.get("mcp_state", "unavailable")),
+    ]
+    items_html = "".join(
+        '<div class="safeguard-row">'
+        f"<dt>{_esc(label)}</dt>"
+        f"<dd>{_esc(value)}</dd>"
+        "</div>"
+        for label, value in rows
+    )
+    return (
+        '<aside class="marginalia" aria-label="Runtime Safeguards">'
+        '<h2 class="marginalia-title">Runtime Safeguards</h2>'
+        f'<dl class="safeguards">{items_html}</dl>'
+        '<p class="marginalia-note">'
+        "Write-back and listener gates are fail-closed. Secrets and endpoint credentials "
+        "are never exposed in status output."
+        "</p>"
+        "</aside>"
+    )
+
+
 def _render_status_page(
     *,
     csrf_token: str,
@@ -490,6 +1312,22 @@ def _render_status_page(
     job_counts = snapshot["job_counts"]
     ledger = snapshot["ledger_summary"]
     conflicts_count = snapshot["conflicts_count"]
+    content_delivery = bool(snapshot.get("content_delivery"))
+    metadata_delivery = bool(snapshot.get("metadata_delivery"))
+    mcp_state = str(snapshot.get("mcp_state", "disabled"))
+    safeguards = snapshot.get("safeguards") or {}
+
+    schematic_html = _render_flow_schematic(
+        papra_state=papra_state,
+        kreuzakt_state=kreuzakt_state,
+        mb_status=mb_status,
+        ledger=ledger,
+        allowed_senders_count=allowed_senders_count,
+        allowlist_paused=allowlist_paused,
+        content_delivery=content_delivery,
+        metadata_delivery=metadata_delivery,
+        mcp_state=mcp_state,
+    )
 
     service_cards = (
         '<div class="grid">'
@@ -535,10 +1373,10 @@ def _render_status_page(
                 "</tr>"
             )
         mb_section = (
-            "<table><thead><tr>"
+            '<div class="table-wrap"><table><thead><tr>'
             "<th>Organisation</th><th>Host</th><th>Username</th><th>Poll State</th>"
             "<th>Last Poll</th><th>Last Success</th><th>Failures</th><th>Last Error</th>"
-            f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table>"
+            f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table></div>"
         )
 
     # Queue counts table
@@ -548,16 +1386,18 @@ def _render_status_page(
         cells = "".join(f"<td>{_esc(counts.get(st, 0))}</td>" for st in _JOB_STATUSES)
         job_rows.append(f"<tr><td>{_esc(kind)}</td>{cells}</tr>")
     jobs_table = (
-        "<table><thead><tr>"
+        '<div class="table-wrap"><table><thead><tr>'
         "<th>Kind</th><th>Pending</th><th>Running</th><th>Done</th><th>Failed</th>"
-        f"</tr></thead><tbody>{''.join(job_rows)}</tbody></table>"
+        f"</tr></thead><tbody>{''.join(job_rows)}</tbody></table></div>"
     )
 
     # Ledger summary
+    progress_html = _render_corpus_progress(ledger)
     if ledger is None:
         ledger_html = '<div class="card muted">Ledger statistics unavailable.</div>'
     else:
         ledger_html = (
+            f"{progress_html}"
             '<div class="grid">'
             f'<div class="card"><strong>References</strong><br>{_esc(ledger["references"])}</div>'
             f'<div class="card"><strong>Indexed (current)</strong><br>'
@@ -570,8 +1410,12 @@ def _render_status_page(
             "</div>"
         )
 
+    marginalia_html = _render_safeguards_marginalia(safeguards)
     content = (
         "<h1>Status</h1>"
+        f"{schematic_html}"
+        '<div class="editorial-body">'
+        '<div class="editorial-main">'
         f"{service_cards}"
         "<h2>Mailbox Poll Health</h2>"
         f"{mb_section}"
@@ -579,6 +1423,9 @@ def _render_status_page(
         f"{jobs_table}"
         "<h2>Index Ledger</h2>"
         f"{ledger_html}"
+        "</div>"
+        f"{marginalia_html}"
+        "</div>"
     )
     return _render_layout("Status", content, csrf_token=csrf_token, active="status")
 
@@ -634,21 +1481,23 @@ def _render_mailboxes_page(
                 )
             if _mailbox_has_boundary_or_history(mb):
                 action_forms.append(
+                    '<details class="action-drawer"><summary>Replay</summary>'
                     f'<form method="post" action="/mailboxes/{mb_path_id}/replay">'
                     f"{csrf_input}"
                     '<input type="number" name="from_uid" min="0" placeholder="from UID" '
-                    'style="width:5.5rem">'
+                    'class="uid-input">'
                     '<label class="inline">'
                     '<input type="checkbox" name="confirm_replay" value="yes">'
                     "Confirm</label>"
-                    '<button type="submit">Replay</button></form>'
+                    '<button type="submit">Replay</button></form></details>'
                 )
             action_forms.append(
+                '<details class="action-drawer"><summary>Delete</summary>'
                 f'<form method="post" action="/mailboxes/{mb_path_id}/delete">'
                 f"{csrf_input}"
                 '<label class="inline"><input type="checkbox" name="confirm_delete" value="yes">'
                 "Confirm</label>"
-                '<button type="submit" class="danger">Delete</button></form>'
+                '<button type="submit" class="danger">Delete</button></form></details>'
             )
 
             rows.append(
@@ -666,11 +1515,11 @@ def _render_mailboxes_page(
                 "</tr>"
             )
         mb_table = (
-            "<table><thead><tr>"
+            '<div class="table-wrap"><table><thead><tr>'
             "<th>ID</th><th>Organisation</th><th>Server</th><th>Username</th>"
             "<th>SSL</th><th>Interval</th><th>Status</th><th>Last UID</th>"
             "<th>Last Error</th><th>Actions</th>"
-            f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+            f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
         )
 
     org_options = ['<option value="">-- New Papra org below --</option>']
@@ -810,6 +1659,7 @@ def build_dashboard_app(
         banner = '<div class="flash flash-err">Invalid password.</div>' if error else ""
         content = (
             '<div class="card login-box">'
+            '<p class="kicker">Archive &amp; Index Companion</p>'
             "<h1>Papra Suite Sign In</h1>"
             f"{banner}"
             '<form method="post" action="/login">'

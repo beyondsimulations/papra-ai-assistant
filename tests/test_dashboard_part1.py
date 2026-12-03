@@ -1841,3 +1841,488 @@ async def test_run_dashboard_listener_raises_dashboard_listener_died_on_unexpect
             await run_dashboard_listener(config, store, stop=stop_c)
     finally:
         store.close()
+
+
+# --- Monochrome Editorial Monograph redesign tests ---------------------------
+
+
+def _parse_hex_rgb(token: str) -> tuple[int, int, int]:
+    raw = token.lstrip("#")
+    if len(raw) in (3, 4):
+        raw = "".join(ch * 2 for ch in raw[:3])
+    elif len(raw) in (6, 8):
+        raw = raw[:6]
+    else:
+        raise AssertionError(f"unexpected hex color length: {token}")
+    return int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
+
+
+def test_base_css_is_strictly_monochrome_editorial_with_dark_mode_and_a11y():
+    from papra_suite.dashboard import _BASE_CSS
+
+    assert "color-scheme: light dark;" in _BASE_CSS
+
+    # Light mode tokens (with >=3:1 --line-strong contrast)
+    for token in (
+        "--paper: #fffbfa",
+        "--plate: #ffffff",
+        "--surface: #f5f4f2",
+        "--surface-2: #eae8e5",
+        "--ink: #070707",
+        "--ink-2: #2e2e2e",
+        "--muted: #595959",
+        "--line: #e0dfdc",
+        "--line-strong: #757472",
+    ):
+        assert token in _BASE_CSS, f"missing light token: {token}"
+
+    # Dark mode media query & tokens (with >=3:1 --line-strong contrast)
+    assert "@media (prefers-color-scheme: dark)" in _BASE_CSS
+    for token in (
+        "--paper: #0b0b0b",
+        "--plate: #111111",
+        "--surface: #161616",
+        "--surface-2: #202020",
+        "--ink: #fafafa",
+        "--ink-2: #d4d4d4",
+        "--muted: #9a9a9a",
+        "--line: #262626",
+        "--line-strong: #767676",
+    ):
+        assert token in _BASE_CSS, f"missing dark token: {token}"
+
+    # Zero functional chromatic color specs and zero chromatic hex (3/4/6/8-digit)
+    assert (
+        re.search(r"\b(?:rgba?|hsla?|oklch|oklab|lch|lab|color)\s*\(", _BASE_CSS, re.IGNORECASE)
+        is None
+    )
+    hex_colors = re.findall(r"#[0-9a-fA-F]{3,8}\b", _BASE_CSS)
+    assert hex_colors, "expected monochrome palette hex values in _BASE_CSS"
+    for hx in hex_colors:
+        r, g, b = _parse_hex_rgb(hx)
+        assert max(r, g, b) - min(r, g, b) <= 6, f"chromatic color forbidden: {hx}"
+
+    # Semantic monochrome encodings, typography, accessibility, responsive polish
+    assert "●" in _BASE_CSS
+    assert "○" in _BASE_CSS
+    assert "tabular-nums" in _BASE_CSS
+    assert ":focus-visible" in _BASE_CSS
+    assert "@media (prefers-reduced-motion: reduce)" in _BASE_CSS
+    assert "860px" in _BASE_CSS
+    assert ".schematic-scroll" in _BASE_CSS
+    assert "min-width: 560px" in _BASE_CSS
+
+
+async def test_status_page_renders_monograph_masthead_svg_schematic_progress_and_safeguards(
+    tmp_path,
+):
+    from papra_suite.dashboard import build_dashboard_app
+    from papra_suite.mcp_server import MCP_ENABLED_SETTING
+
+    # Config uses refuse/0.5, while live SQLite store overrides to allow/0.75
+    config = _make_config(
+        tmp_path,
+        PAPRA_ALLOWED_SENDERS="alice@example.com",
+        SWEEP_INTERVAL_S="120",
+        PAPRA_CONTENT_SHRINK_POLICY="refuse",
+        PAPRA_CONTENT_SHRINK_RATIO="0.5",
+        PAPRA_MAX_DOCUMENT_BYTES=str(50 * 1024 * 1024),
+        PAPRA_MCP_URL="https://mcp.example.ts.net",
+    )
+    store = _make_store(tmp_path)
+    store.set_setting("content_shrink_policy", "allow")
+    store.set_setting("content_shrink_ratio", "0.75")
+    org_id = store.create_org(papra_org_id="org_ed", name="Editorial Org")
+    mb_secret = "imap-editorial-secret-pw"
+    # 1 active mailbox, 1 paused mailbox
+    mid_active = store.create_mailbox(
+        org_id=org_id, host="imap1.ed.example", port=993,
+        username="active@ed.example", password=mb_secret, operator_paused=True,
+    )
+    assert store.activate_mailbox_boundary(
+        store.get_mailbox(mid_active), uidvalidity="100", uid_next=10
+    )
+    store.create_mailbox(
+        org_id=org_id, host="imap2.ed.example", port=993,
+        username="paused@ed.example", password=mb_secret, operator_paused=True,
+    )
+
+    try:
+        app = build_dashboard_app(
+            config,
+            store,
+            papra=FakePapra(healthy=True),
+            kreuzakt=FakeKreuzakt(status="ok"),
+            fail_delay_s=0.0,
+        )
+        async with _client_for(app) as client:
+            await _login(client)
+
+            # A. Zero references -> no corpus progress bar; delivery off; MCP disabled
+            resp_empty = await client.get("/")
+            assert resp_empty.status_code == 200
+            body_empty = resp_empty.text
+
+            # Editorial masthead and zero JS
+            assert '<header class="masthead">' in body_empty
+            assert "Papra Suite" in body_empty
+            assert "Archive &amp; Index Companion" in body_empty
+            assert "<script" not in body_empty.lower()
+
+            # Inline Figure 1 SVG schematic inside .schematic-scroll with strictly CSS variables
+            assert '<div class="schematic-scroll"><svg' in body_empty
+            svg_match = re.search(r"<svg\b[^>]*>.*?</svg>", body_empty, re.DOTALL)
+            assert svg_match is not None, "Figure 1 inline <svg> schematic missing on /"
+            svg_html = svg_match.group(0)
+            for node_label in ("IMAP Mail", "Papra Record", "Kreuzakt OCR", "MCP Search"):
+                assert node_label in svg_html
+            assert "var(--ink)" in svg_html
+            assert re.search(r"#[0-9a-fA-F]{3,8}\b", svg_html) is None
+
+            # No corpus progress bar when references == 0
+            assert 'class="corpus-progress"' not in body_empty
+
+            # Asymmetric 2-column layout + Runtime Safeguards marginalia (live store shrink)
+            assert 'class="editorial-body"' in body_empty
+            assert "Runtime Safeguards" in body_empty
+            assert "<dt>Content Delivery</dt><dd>off</dd>" in body_empty
+            assert "<dt>Metadata Delivery</dt><dd>off</dd>" in body_empty
+            assert "<dt>Sweep Interval</dt><dd>120 s</dd>" in body_empty
+            assert "<dt>Shrink Policy</dt><dd>allow (0.75)</dd>" in body_empty
+            assert "<dt>Max PDF Size</dt><dd>50 MiB</dd>" in body_empty
+            assert "<dt>MCP Listener</dt><dd>disabled</dd>" in body_empty
+            # Delivery off -> deliver connector is dashed
+            assert 'stroke-dasharray="4 3"' in svg_html
+
+            # Zero secret or raw URL leakage on Status
+            for forbidden in (
+                mb_secret,
+                config.admin_password,
+                config.papra_api_key,
+                config.llm_api_key,
+                config.papra_base_url,
+                config.llm_base_url,
+                config.kreuzakt_base_url,
+                config.mcp_url,
+            ):
+                assert forbidden not in body_empty
+
+            # B. Seed 2 references, 1 indexed (50%), enable delivery & MCP
+            store.ledger_upsert_reference(
+                papra_org_id="org_ed", papra_document_id="doc_1", file_hash="fh1"
+            )
+            store.ledger_set_kreuzakt_id(
+                papra_org_id="org_ed", papra_document_id="doc_1", kreuzakt_id=1, generation=1
+            )
+            store.ledger_upsert_reference(
+                papra_org_id="org_ed", papra_document_id="doc_2", file_hash="fh2"
+            )
+            store.set_setting("index_content_delivery", "1")
+            store.set_setting("index_metadata_delivery", "true")
+            store.set_setting(MCP_ENABLED_SETTING, "1")
+
+            resp_populated = await client.get("/")
+            assert resp_populated.status_code == 200
+            body_pop = resp_populated.text
+            assert 'class="corpus-progress"' in body_pop
+            assert 'role="progressbar"' in body_pop
+            assert 'aria-label="Corpus indexing progress"' in body_pop
+            assert 'aria-valuenow="50"' in body_pop
+            assert "1 / 2" in body_pop
+            assert "50%" in body_pop
+            assert "<dt>Content Delivery</dt><dd>on</dd>" in body_pop
+            assert "<dt>Metadata Delivery</dt><dd>on</dd>" in body_pop
+            assert "<dt>MCP Listener</dt><dd>enabled</dd>" in body_pop
+            # All 4 pipeline stages active + delivery on -> no dashed connectors in SVG
+            svg_pop = re.search(r"<svg\b[^>]*>.*?</svg>", body_pop, re.DOTALL)
+            assert svg_pop is not None
+            assert 'stroke-dasharray="4 3"' not in svg_pop.group(0)
+
+            # Every <table> on Status is wrapped in <div class="table-wrap">
+            tables_on_status = len(re.findall(r"<table\b", body_pop))
+            wrapped_on_status = len(re.findall(r'<div class="table-wrap"><table\b', body_pop))
+            assert tables_on_status >= 2
+            assert wrapped_on_status == tables_on_status
+
+        # C. SWEEP_INTERVAL_S=0 shows "off (0 s)" and /login omits masthead
+        cfg_zero_sweep = _make_config(tmp_path, SWEEP_INTERVAL_S="0")
+        app_zero = build_dashboard_app(cfg_zero_sweep, store, fail_delay_s=0.0)
+        async with _client_for(app_zero) as client:
+            login_html = (await client.get("/login")).text
+            assert '<div class="card login-box">' in login_html
+            assert '<header class="masthead">' not in login_html
+            await _login(client)
+            zero_body = (await client.get("/")).text
+            assert "<dt>Sweep Interval</dt><dd>off (0 s)</dd>" in zero_body
+    finally:
+        store.close()
+
+
+def test_format_safeguards_hardens_invalid_config_and_uses_binary_units():
+    from papra_suite.dashboard import _format_safeguards
+
+    # Missing/None/bool/string/negative values never raise and render "unavailable"
+    for bad_cfg in (
+        SimpleNamespace(),
+        SimpleNamespace(sweep_interval_s=None, max_document_bytes=None),
+        SimpleNamespace(sweep_interval_s="not-a-number", max_document_bytes="100MB"),
+        SimpleNamespace(sweep_interval_s=True, max_document_bytes=True),
+        SimpleNamespace(sweep_interval_s=-5, max_document_bytes=-1),
+        SimpleNamespace(sweep_interval_s=0, max_document_bytes=0),
+    ):
+        res = _format_safeguards(
+            bad_cfg,
+            content_delivery=None,
+            metadata_delivery=None,
+            shrink_policy=None,
+            shrink_ratio=None,
+            mcp_state="unavailable",
+        )
+        if getattr(bad_cfg, "sweep_interval_s", None) == 0 and not isinstance(
+            getattr(bad_cfg, "sweep_interval_s", None), bool
+        ):
+            assert res["sweep_interval"] == "off (0 s)"
+        else:
+            assert res["sweep_interval"] == "unavailable"
+        assert res["max_pdf_size"] == "unavailable"
+        assert res["content_delivery"] == "unavailable"
+        assert res["metadata_delivery"] == "unavailable"
+        assert res["shrink_policy"] == "unavailable"
+        assert res["mcp_state"] == "unavailable"
+
+    # Binary size units: B, KiB, MiB
+    assert _format_safeguards(
+        SimpleNamespace(sweep_interval_s=60, max_document_bytes=512),
+        content_delivery=True,
+        metadata_delivery=False,
+        shrink_policy="refuse",
+        shrink_ratio=0.5,
+        mcp_state="enabled",
+    )["max_pdf_size"] == "512 B"
+    assert _format_safeguards(
+        SimpleNamespace(sweep_interval_s=60, max_document_bytes=2048),
+        content_delivery=True,
+        metadata_delivery=False,
+        shrink_policy="refuse",
+        shrink_ratio=0.5,
+        mcp_state="enabled",
+    )["max_pdf_size"] == "2 KiB"
+    assert _format_safeguards(
+        SimpleNamespace(sweep_interval_s=60, max_document_bytes=1536),
+        content_delivery=True,
+        metadata_delivery=False,
+        shrink_policy="refuse",
+        shrink_ratio=0.5,
+        mcp_state="enabled",
+    )["max_pdf_size"] == "1.5 KiB"
+    assert _format_safeguards(
+        SimpleNamespace(sweep_interval_s=60, max_document_bytes=1536 * 1024),
+        content_delivery=True,
+        metadata_delivery=False,
+        shrink_policy="refuse",
+        shrink_ratio=0.5,
+        mcp_state="enabled",
+    )["max_pdf_size"] == "1.5 MiB"
+
+
+async def test_status_snapshot_and_page_degrade_cleanly_on_sqlite_errors(tmp_path, monkeypatch):
+    import sqlite3
+
+    from papra_suite.dashboard import build_dashboard_app
+
+    config = _make_config(tmp_path)
+    store = _make_store(tmp_path)
+
+    def boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError(
+            f"database is locked {config.admin_password} {config.papra_api_key}"
+        )
+
+    monkeypatch.setattr(store, "get_setting", boom)
+    monkeypatch.setattr(store, "list_mailboxes", boom)
+    monkeypatch.setattr(store, "ledger_stats", boom)
+    monkeypatch.setattr(store, "ledger_count_content_conflicts", boom)
+    monkeypatch.setattr(store, "count_jobs_by_status", boom)
+
+    try:
+        app = build_dashboard_app(config, store, fail_delay_s=0.0)
+        async with _client_for(app) as client:
+            await _login(client)
+            resp = await client.get("/")
+            assert resp.status_code == 200
+            body = resp.text
+            assert "<dt>Content Delivery</dt><dd>unavailable</dd>" in body
+            assert "<dt>Metadata Delivery</dt><dd>unavailable</dd>" in body
+            assert "<dt>Shrink Policy</dt><dd>unavailable</dd>" in body
+            assert "<dt>MCP Listener</dt><dd>unavailable</dd>" in body
+            assert "store error" in body
+            assert config.admin_password not in body
+            assert config.papra_api_key not in body
+            assert "database is locked" not in body
+    finally:
+        store.close()
+
+
+def test_corpus_progress_clamps_bounds_and_includes_aria_label():
+    from papra_suite.dashboard import _render_corpus_progress
+
+    assert _render_corpus_progress(None) == ""
+    assert _render_corpus_progress({"references": 0, "indexed_current": 0}) == ""
+
+    clamped_high = _render_corpus_progress({"references": 2, "indexed_current": 5})
+    assert 'aria-label="Corpus indexing progress"' in clamped_high
+    assert 'aria-valuenow="100"' in clamped_high
+    assert "width: 100%" in clamped_high
+
+    clamped_low = _render_corpus_progress({"references": 2, "indexed_current": -3})
+    assert 'aria-valuenow="0"' in clamped_low
+    assert "width: 0%" in clamped_low
+
+
+def test_flow_schematic_states_error_degraded_metadata_only_and_xss_escaping():
+    from papra_suite.dashboard import _render_flow_schematic, _render_safeguards_marginalia
+
+    # 1. Mailbox with epoch_verification_pending_or_interrupted + epoch_blocked:
+    #    must NOT count as active or fold into paused; IMAP node enters err state (stroke-width=2)
+    svg_err = _render_flow_schematic(
+        papra_state="unreachable",
+        kreuzakt_state="unreachable",
+        mb_status={
+            "configuration": "configured",
+            "mailboxes": [
+                {"enabled": True, "state": "epoch_verification_pending_or_interrupted"},
+                {"enabled": False, "state": "epoch_blocked"},
+            ],
+        },
+        ledger=None,
+        allowed_senders_count=1,
+        allowlist_paused=True,
+        content_delivery=False,
+        metadata_delivery=False,
+        mcp_state="refused",
+    )
+    assert "0 active · 2 err" in svg_err
+    assert "paused" not in svg_err.split("1 senders")[0]  # err rows not folded into paused count
+    assert "1 senders (paused)" in svg_err
+    assert "bind refused" in svg_err
+    assert 'stroke-width="2"' in svg_err
+
+    # 2. Unavailable store -> IMAP & MCP show "store error" and err stroke
+    svg_unavail = _render_flow_schematic(
+        papra_state="ok",
+        kreuzakt_state="ok",
+        mb_status={"configuration": "unavailable", "mailboxes": None},
+        ledger={"references": 3, "indexed_current": 3},
+        allowed_senders_count=2,
+        allowlist_paused=False,
+        content_delivery=False,
+        metadata_delivery=True,
+        mcp_state="unavailable",
+    )
+    svg_unavail_inner = re.search(r"<svg\b[^>]*>.*?</svg>", svg_unavail, re.DOTALL)
+    assert svg_unavail_inner is not None
+    assert svg_unavail_inner.group(0).count("store error") == 2
+    assert "standby" not in svg_unavail_inner.group(0)
+    # metadata_delivery=True alone makes the deliver connector solid (no dash on y=98 line)
+    assert re.search(
+        r'<line x1="360" y1="98" x2="402" y2="98" stroke="var\(--ink\)" stroke-width="1\.25"/>',
+        svg_unavail,
+    )
+
+    # 3. XSS strings in schematic & marginalia are strictly HTML-escaped
+    xss = '<script>alert("svg")</script>'
+    svg_xss = _render_flow_schematic(
+        papra_state=xss,
+        kreuzakt_state="ok",
+        mb_status={"configuration": "not_configured", "mailboxes": []},
+        ledger=None,
+        allowed_senders_count=0,
+        allowlist_paused=False,
+        content_delivery=False,
+        metadata_delivery=False,
+        mcp_state=xss,
+    )
+    assert xss not in svg_xss
+    assert html_mod.escape(xss, quote=True) in svg_xss
+
+    marg_xss = _render_safeguards_marginalia({"shrink_policy": xss, "mcp_state": xss})
+    assert xss not in marg_xss
+    assert html_mod.escape(xss, quote=True) in marg_xss
+
+
+async def test_responsive_table_wraps_and_action_drawers_across_pages(tmp_path):
+    from papra_suite import mcp_tokens
+    from papra_suite.dashboard import build_dashboard_app
+
+    config = _make_config(tmp_path, PAPRA_MCP_URL="https://mcp.example.ts.net")
+    store = _make_store(tmp_path)
+    org_id = store.create_org(papra_org_id="org_ui", name="UI Org")
+    mid = store.create_mailbox(
+        org_id=org_id, host="imap.ui.example", port=993,
+        username="u@ui.example", password="pw", operator_paused=True,
+    )
+    assert store.activate_mailbox_boundary(
+        store.get_mailbox(mid), uidvalidity="10", uid_next=20
+    )
+    # Seed 1 failed job and 1 content conflict for /jobs tables
+    jid = store.enqueue_job(
+        kind="index", papra_org_id="org_ui", document_id="doc_f",
+        content_hash="hf", payload={},
+    )
+    assert jid is not None
+    store.mark_job_failed(jid, "failed error", max_attempts=1)
+    store.ledger_upsert_reference(
+        papra_org_id="org_ui", papra_document_id="doc_c", file_hash="fhc"
+    )
+    store.ledger_set_kreuzakt_id(
+        papra_org_id="org_ui", papra_document_id="doc_c", kreuzakt_id=9, generation=1
+    )
+    store.ledger_record_delivery(
+        papra_org_id="org_ui", papra_document_id="doc_c",
+        delivered_at="2026-12-01T12:00:00+00:00",
+        delivered_sha="sha_a", generation=1,
+    )
+    store.ledger_record_content_conflict("org_ui", "doc_c", held_sha="sha_b", new_sha="sha_c")
+    # Seed 1 active MCP token for /mcp table
+    mcp_tokens.mint_token(store, label="ui-device", org_ids=["org_ui"])
+
+    try:
+        app = build_dashboard_app(config, store, fail_delay_s=0.0)
+        async with _client_for(app) as client:
+            await _login(client)
+
+            # /mailboxes: table-wrap + Replay and Delete inside <details class="action-drawer">
+            mb_page = (await client.get("/mailboxes")).text
+            assert len(re.findall(r"<table\b", mb_page)) == 1
+            assert len(re.findall(r'<div class="table-wrap"><table\b', mb_page)) == 1
+            assert re.search(
+                r'<details class="action-drawer"><summary>Replay</summary>.*?'
+                rf'action="/mailboxes/{re.escape(mid)}/replay".*?</details>',
+                mb_page,
+                re.DOTALL,
+            )
+            assert re.search(
+                r'<details class="action-drawer"><summary>Delete</summary>.*?'
+                rf'action="/mailboxes/{re.escape(mid)}/delete".*?</details>',
+                mb_page,
+                re.DOTALL,
+            )
+
+            # /jobs: both failed jobs and conflicts tables wrapped in .table-wrap
+            jobs_page = (await client.get("/jobs")).text
+            jobs_tables = len(re.findall(r"<table\b", jobs_page))
+            assert jobs_tables == 2
+            assert len(re.findall(r'<div class="table-wrap"><table\b', jobs_page)) == jobs_tables
+
+            # /mcp: tokens table wrapped in .table-wrap + Revoke inside action-drawer
+            mcp_page = (await client.get("/mcp")).text
+            assert len(re.findall(r"<table\b", mcp_page)) == 1
+            assert len(re.findall(r'<div class="table-wrap"><table\b', mcp_page)) == 1
+            assert re.search(
+                r'<details class="action-drawer"><summary>Revoke</summary>.*?'
+                r'action="/mcp/tokens/revoke".*?</details>',
+                mcp_page,
+                re.DOTALL,
+            )
+    finally:
+        store.close()
